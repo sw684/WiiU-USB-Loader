@@ -95,10 +95,11 @@ else
 endif
 #-------------------------------------------------------------------------------
 
-export OFILES_BIN	:=	$(addsuffix .o,$(BINFILES))
+export FORWARDER	:=	$(CURDIR)/forwarder
+export OFILES_BIN	:=	$(addsuffix .o,$(BINFILES)) forwarder.rpx.o
 export OFILES_SRC	:=	$(CPPFILES:.cpp=.o) $(CFILES:.c=.o) $(SFILES:.s=.o)
 export OFILES 	:=	$(OFILES_BIN) $(OFILES_SRC)
-export HFILES_BIN	:=	$(addsuffix .h,$(subst .,_,$(BINFILES)))
+export HFILES_BIN	:=	$(addsuffix .h,$(subst .,_,$(BINFILES))) forwarder_rpx.h
 
 export INCLUDE	:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
 			$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
@@ -175,6 +176,15 @@ $(OFILES_SRC)	: $(HFILES_BIN)
 #-------------------------------------------------------------------------------
 %.bin.o	%_bin.h :	%.bin
 #-------------------------------------------------------------------------------
+	@echo $(notdir $<)
+	@$(bin2o)
+
+# The program inside each forwarder
+forwarder.elf: $(FORWARDER)/forwarder.cpp
+	@echo $(notdir $<)
+	@$(CXX) -O2 -Wall -ffunction-sections $(MACHDEP) -D__WIIU__ -D__WUT__ -I$(WUT_ROOT)/include $< $(RPXSPECS) -L$(WUT_ROOT)/lib -lwut -o $@
+
+%.rpx.o %_rpx.h : %.rpx
 	@echo $(notdir $<)
 	@$(bin2o)
 

@@ -8,6 +8,7 @@
 //   3. write sd:/wiiu/usbloader/pending.txt for the WiiU USB Loader plugin (content + save redirection)
 //   4. launch Daily Log as the host
 // Needs: the Mocha fork in Aroma's setup modules and WiiUUSBLoader.wps loaded.
+#include "forwarder_create.h"
 #include "usb_disc.h"
 #include "usb_partition.h"
 #include "wua.h"
@@ -22,6 +23,7 @@
 #include <fat.h>
 #include <mocha/mocha.h>
 #include <padscore/kpad.h>
+#include <sysapp/args.h>
 #include <sysapp/launch.h>
 #include <sysapp/title.h>
 #include <vpad/input.h>
@@ -171,7 +173,7 @@ static void drawFrame(const char *hint) {
 
 // ---------------------------------------------------------------- input (VPAD + Wii Remote/Pro/Classic via KPAD)
 
-enum { BTN_UP = 1, BTN_DOWN = 2, BTN_LEFT = 4, BTN_RIGHT = 8, BTN_A = 16, BTN_B = 32, BTN_PLUS = 64 };
+enum { BTN_UP = 1, BTN_DOWN = 2, BTN_LEFT = 4, BTN_RIGHT = 8, BTN_A = 16, BTN_B = 32, BTN_PLUS = 64 , BTN_Y = 1 << 12};
 
 static uint32_t gHeld, gPressed;
 static int gRepeatTimer;
@@ -190,6 +192,7 @@ static void pollInput(void) {
         if (v.hold & VPAD_BUTTON_A) vpadHeld |= BTN_A;
         if (v.hold & VPAD_BUTTON_B) vpadHeld |= BTN_B;
         if (v.hold & VPAD_BUTTON_PLUS) vpadHeld |= BTN_PLUS;
+        if (v.hold & VPAD_BUTTON_Y) vpadHeld |= BTN_Y;
         if (v.leftStick.y > 0.6f) vpadHeld |= BTN_UP;
         if (v.leftStick.y < -0.6f) vpadHeld |= BTN_DOWN;
     } else if (verr == VPAD_READ_INVALID_CONTROLLER) {
@@ -211,6 +214,7 @@ static void pollInput(void) {
             if (h & WPAD_PRO_BUTTON_A) held |= BTN_A;
             if (h & WPAD_PRO_BUTTON_B) held |= BTN_B;
             if (h & WPAD_PRO_BUTTON_PLUS) held |= BTN_PLUS;
+            if (h & WPAD_PRO_BUTTON_Y) held |= BTN_Y;
         } else {
             uint32_t h = k.hold;
             if (h & WPAD_BUTTON_UP) held |= BTN_UP;
@@ -220,6 +224,7 @@ static void pollInput(void) {
             if (h & WPAD_BUTTON_A) held |= BTN_A;
             if (h & WPAD_BUTTON_B) held |= BTN_B;
             if (h & WPAD_BUTTON_PLUS) held |= BTN_PLUS;
+            if (h & WPAD_BUTTON_1) held |= BTN_Y;
             if (k.extensionType == WPAD_EXT_CLASSIC || k.extensionType == WPAD_EXT_MPLUS_CLASSIC) {
                 uint32_t c = k.classic.hold;
                 if (c & WPAD_CLASSIC_BUTTON_UP) held |= BTN_UP;
@@ -227,6 +232,7 @@ static void pollInput(void) {
                 if (c & WPAD_CLASSIC_BUTTON_A) held |= BTN_A;
                 if (c & WPAD_CLASSIC_BUTTON_B) held |= BTN_B;
                 if (c & WPAD_CLASSIC_BUTTON_PLUS) held |= BTN_PLUS;
+                if (c & WPAD_CLASSIC_BUTTON_Y) held |= BTN_Y;
             }
         }
     }
@@ -723,8 +729,10 @@ static int sendCodeDir(const char *codeDir, const char *rpxName) {
 }
 
 static char gError[2][256];
+static int gNotice; // the message screen is reporting success
 
 static int fail(const char *line1, const char *fmt, ...) {
+    gNotice = 0;
     snprintf(gError[0], sizeof gError[0], "%s", line1);
     va_list va;
     va_start(va, fmt);
@@ -1122,6 +1130,63 @@ static int launchGame(const Game *g) {
     return 0;
 }
 
+// ---------------------------------------------------------------- forwarders
+
+static int makeForwarder(const Game *g) {
+    if (g->problem[0]) return fail("This game folder is incomplete", "%s", g->problem);
+
+    char name[101];
+    size_t n = 0;
+    const char *s = g->name;
+    while (*s == '.' || *s == '_' || *s == ' ') s++; // the menu ignores such files
+    for (; *s && n + 1 < sizeof name; s++) {
+        unsigned char c = *s;
+        name[n++] = (c < 0x20 || strchr("\\/:*?\"<>|", c)) ? '-' : c;
+    }
+    // Don't cut a UTF-8 character in half
+    if (*s) while (n > 0 && ((unsigned char) *s & 0xC0) == 0x80) { n--; s--; }
+    name[n] = 0;
+
+    char target[512], metaDir[512], path[768], author[128] = "WiiU USB Loader";
+    snprintf(target, sizeof target, SD_ROOT "wiiu/apps/%s - %s.wuhb", name, g->id);
+    snprintf(metaDir, sizeof metaDir, USB_GAMES "/%s/meta", g->folder);
+    snprintf(path, sizeof path, "%s/meta.xml", metaDir);
+    char *xml = readFile(path, 256 * 1024, NULL);
+    if (xml) {
+        char v[128];
+        if (xmlValue(xml, "publisher_en", v, sizeof v)) snprintf(author, sizeof author, "%s", v);
+        free(xml);
+    }
+    mkdirs(SD_ROOT "wiiu/apps");
+    if (forwarderCreate(target, g->folder, g->name, author, metaDir) != 0)
+        return fail("Couldn't write the forwarder", "Check the SD card isn't full or locked.");
+    fail("Added to the Wii U Menu", "Close the loader to see %s.", g->name);
+    gNotice = 1;
+    return 0;
+}
+
+// The folder name a forwarder asked for, or empty
+static char gWanted[256];
+
+static void readLaunchArg(SYSDeserializeArg *arg, void *args) {
+    if (!_SYSDeserializeStandardArg(arg, (SYSStandardArgs *) args) && !strcmp(arg->argName, "sys:pack"))
+        SYSDeserializeSysArgsFromBlock(arg->data, arg->size, readLaunchArg, args);
+}
+
+// The argument is the app's path, a zero, then "usbgame:<folder>"
+static void readWantedGame(void) {
+    SYSStandardArgs args;
+    memset(&args, 0, sizeof args);
+    SYSDeserializeSysArgs(readLaunchArg, &args);
+    const char *data = (const char *) args.anchorData;
+    size_t size      = args.anchorSize;
+    if (!data || size > 0x1000) return;
+    size_t start = strnlen(data, size) + 1;
+    if (start + 8 >= size || strncmp(data + start, "usbgame:", 8)) return;
+    start += 8;
+    snprintf(gWanted, sizeof gWanted, "%.*s", (int) (size - start), data + start);
+}
+
 // ---------------------------------------------------------------- main
 
 enum { SCREEN_LIST, SCREEN_ERROR, SCREEN_LAUNCHING };
@@ -1180,6 +1245,20 @@ int main(int argc, char **argv) {
 
     int sel = 0, top = 0;
     const int rowH = 112, listY = 100, rows = 5;
+    // Started from a forwarder: go straight to its game
+    readWantedGame();
+    if (screen == SCREEN_LIST && gWanted[0]) {
+        int i = 0;
+        while (i < gGameCount && strcmp(gGames[i].folder, gWanted)) i++;
+        if (i < gGameCount) {
+            sel    = i;
+            screen = launchGame(&gGames[i]) == 0 ? SCREEN_LAUNCHING : SCREEN_ERROR;
+        } else {
+            fail("Game not found", "%s isn't on this USB drive.", gWanted);
+            screen = SCREEN_ERROR;
+        }
+    }
+
     int running = 1;
     while (running) {
         SDL_Event ev;
@@ -1205,7 +1284,13 @@ int main(int argc, char **argv) {
                 continue;
             }
 
-            drawFrame("D-Pad: choose    A: start    HOME: exit");
+            if ((gPressed & BTN_Y) && gGameCount) {
+                makeForwarder(&gGames[sel]);
+                screen = SCREEN_ERROR; // shows either the error or the success notice
+                continue;
+            }
+
+            drawFrame("D-Pad: choose    A: start    Y: add to Wii U Menu    HOME: exit");
             if (gPluginLoaded == 0) drawText(gFontSmall, RED, SCREEN_W - 40, SCREEN_H - 44, 2, 0, "WiiU USB Loader plugin not installed");
             else if (gPluginLoaded == 1) drawText(gFontSmall, GREEN, SCREEN_W - 40, SCREEN_H - 44, 2, 0, "Plugin installed");
             if (!gGameCount) {
@@ -1232,7 +1317,7 @@ int main(int argc, char **argv) {
         } else if (screen == SCREEN_ERROR) {
             if (!fatalError && (gPressed & (BTN_B | BTN_A))) { screen = SCREEN_LIST; continue; }
             drawFrame(fatalError ? "HOME: exit" : "B: back    HOME: exit");
-            drawText(gFont, RED, SCREEN_W / 2, 270, 1, 1180, "%s", gError[0]);
+            drawText(gFont, gNotice ? GREEN : RED, SCREEN_W / 2, 270, 1, 1180, "%s", gError[0]);
             drawText(gFontSmall, WHITE, SCREEN_W / 2, 340, 1, 1180, "%s", gError[1]);
         } else { // SCREEN_LAUNCHING: wait for the system to close this app
             drawFrame(NULL);
