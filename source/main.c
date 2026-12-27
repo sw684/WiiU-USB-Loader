@@ -8,6 +8,8 @@
 //   3. write sd:/wiiu/usbloader/pending.txt for the WiiU USB Loader plugin (content + save redirection)
 //   4. launch Daily Log as the host
 // Needs: the Mocha fork in Aroma's setup modules and WiiUUSBLoader.wps loaded.
+#include "forwarder_create.h"
+#include "carousel.h"
 #include "usb_disc.h"
 #include "usb_partition.h"
 #include "wua.h"
@@ -22,6 +24,7 @@
 #include <fat.h>
 #include <mocha/mocha.h>
 #include <padscore/kpad.h>
+#include <sysapp/args.h>
 #include <sysapp/launch.h>
 #include <sysapp/title.h>
 #include <vpad/input.h>
@@ -160,20 +163,115 @@ static void fillRect(int x, int y, int w, int h, Uint8 r, Uint8 g, Uint8 b) {
     SDL_RenderFillRect(gRen, &rc);
 }
 
+// ---- button icons for the hint bar, drawn from shapes
+
+// A circle, or a pill when cx0 and cx1 differ, with a soft one-pixel edge so it doesn't look jagged
+static void fillStadium(float cx0, float cx1, float cy, float r, SDL_Color c) {
+    enum { N = 24, P = 2 * (N + 1) };
+    SDL_Vertex v[1 + 2 * P];
+    int idx[P * 9];
+    int n = 0;
+    SDL_Color clear = c;
+    clear.a = 0;
+    v[0] = (SDL_Vertex){{(cx0 + cx1) / 2, cy}, c, {0, 0}};
+    for (int i = 0; i < P; i++) {
+        int k    = i % (N + 1);
+        float a  = (i <= N ? -1.5707963f : 1.5707963f) + 3.1415927f * k / N;
+        float cx = i <= N ? cx1 : cx0, co = cosf(a), si = sinf(a);
+        v[1 + i]     = (SDL_Vertex){{cx + (r - 0.7f) * co, cy + (r - 0.7f) * si}, c, {0, 0}};
+        v[1 + P + i] = (SDL_Vertex){{cx + (r + 0.7f) * co, cy + (r + 0.7f) * si}, clear, {0, 0}};
+    }
+    for (int i = 0; i < P; i++) {
+        int j = (i + 1) % P, in0 = 1 + i, in1 = 1 + j, out0 = 1 + P + i, out1 = 1 + P + j;
+        int q[] = {0, in0, in1, in0, out0, in1, in1, out0, out1};
+        for (int k = 0; k < 9; k++) idx[n++] = q[k];
+    }
+    SDL_BlendMode old;
+    SDL_GetRenderDrawBlendMode(gRen, &old);
+    SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
+    SDL_RenderGeometry(gRen, NULL, v, 1 + 2 * P, idx, n);
+    SDL_SetRenderDrawBlendMode(gRen, old);
+}
+
+static void fillCircle(float cx, float cy, float r, SDL_Color c) { fillStadium(cx, cx, cy, r, c); }
+
+static void fillTriangle(SDL_FPoint a, SDL_FPoint b, SDL_FPoint c, SDL_Color col) {
+    SDL_Vertex v[3] = {{a, col, {0, 0}}, {b, col, {0, 0}}, {c, col, {0, 0}}};
+    SDL_RenderGeometry(gRen, NULL, v, 3, NULL, 0);
+}
+
+static void rect(int x, int y, int w, int h, SDL_Color c) { fillRect(x, y, w, h, c.r, c.g, c.b); }
+
+// Draws the icon named between { } at x, centred on cy. Returns its width.
+static int drawIcon(const char *name, int x, int cy) {
+    const SDL_Color face = {222, 228, 238, 255}, ink = {30, 38, 52, 255};
+    if (!strcmp(name, "-") || !strcmp(name, "+")) {
+        fillStadium(x + 11, x + 29, cy, 11, face);
+        rect(x + 13, cy - 2, 14, 4, ink);
+        if (name[0] == '+') rect(x + 18, cy - 7, 4, 14, ink);
+        return 40;
+    }
+    if (!strcmp(name, "HOME")) {
+        fillCircle(x + 15, cy, 15, face);
+        fillTriangle((SDL_FPoint){x + 15, cy - 10}, (SDL_FPoint){x + 5, cy}, (SDL_FPoint){x + 25, cy}, ink);
+        rect(x + 9, cy, 12, 9, ink);
+        rect(x + 13, cy + 3, 4, 6, face);
+        return 30;
+    }
+    if (!strcmp(name, "DPAD") || !strcmp(name, "LR")) {
+        SDL_Color on = face, off = {95, 100, 110, 255};
+        rect(x + 10, cy - 15, 10, 30, name[0] == 'D' ? on : off);
+        rect(x, cy - 5, 30, 10, on);
+        return 30;
+    }
+    char letter[2] = {name[0], 0}; // A, B, X or Y
+    fillCircle(x + 15, cy, 15, face);
+    drawText(gFontSmall, ink, x + 15, cy - TTF_FontHeight(gFontSmall) / 2, 1, 0, "%s", letter);
+    return 30;
+}
+
+// Hint text with icons: "{A} Start    {-} Change view". Names: A B X Y + - HOME DPAD LR
+static void drawHint(const char *hint) {
+    int x = 40, cy = SCREEN_H - 28;
+    while (*hint) {
+        if (*hint == '{') {
+            char name[8] = {0};
+            const char *end = strchr(hint, '}');
+            if (end && end - hint - 1 < (int) sizeof name) {
+                memcpy(name, hint + 1, end - hint - 1);
+                x += drawIcon(name, x, cy) + 10;
+                hint = end + 1;
+                continue;
+            }
+        }
+        char part[128];
+        size_t n = strcspn(hint + 1, "{") + 1;
+        if (n >= sizeof part) n = sizeof part - 1;
+        memcpy(part, hint, n);
+        part[n] = 0;
+        drawText(gFontSmall, GREY, x, SCREEN_H - 44, 0, 0, "%s", part);
+        int w = 0;
+        TTF_SizeUTF8(gFontSmall, part, &w, NULL);
+        x += w;
+        hint += n;
+    }
+}
+
 static void drawFrame(const char *hint) {
     fillRect(0, 0, SCREEN_W, SCREEN_H, 18, 22, 30);
     fillRect(0, 0, SCREEN_W, 80, 30, 38, 52);
     drawText(gFontBig, WHITE, 40, 16, 0, 0, "WiiU USB Loader");
     drawText(gFontSmall, GREY, SCREEN_W - 40, 30, 2, 0, "games from usb:/wiiu/games and usb:/wiiu/wua  -  " APP_VERSION);
     fillRect(0, SCREEN_H - 56, SCREEN_W, 56, 30, 38, 52);
-    if (hint) drawText(gFontSmall, GREY, 40, SCREEN_H - 44, 0, 0, "%s", hint);
+    if (hint) drawHint(hint);
 }
 
 // ---------------------------------------------------------------- input (VPAD + Wii Remote/Pro/Classic via KPAD)
 
-enum { BTN_UP = 1, BTN_DOWN = 2, BTN_LEFT = 4, BTN_RIGHT = 8, BTN_A = 16, BTN_B = 32, BTN_PLUS = 64 };
+enum { BTN_UP = 1, BTN_DOWN = 2, BTN_LEFT = 4, BTN_RIGHT = 8, BTN_A = 16, BTN_B = 32, BTN_PLUS = 64, BTN_MINUS = 1 << 13, BTN_Y = 1 << 12 };
 
 static uint32_t gHeld, gPressed;
+static int gTouching, gTouchX, gTouchY; // GamePad touchscreen, in 1280x720
 static int gRepeatTimer;
 
 static void pollInput(void) {
@@ -188,8 +286,16 @@ static void pollInput(void) {
         if (v.hold & VPAD_BUTTON_LEFT) vpadHeld |= BTN_LEFT;
         if (v.hold & VPAD_BUTTON_RIGHT) vpadHeld |= BTN_RIGHT;
         if (v.hold & VPAD_BUTTON_A) vpadHeld |= BTN_A;
+        VPADTouchData tp;
+        VPADGetTPCalibratedPointEx(VPAD_CHAN_0, VPAD_TP_1280X720, &tp, &v.tpNormal);
+        if (!tp.touched) gTouching = 0;
+        else if (tp.validity == VPAD_VALID) { gTouching = 1; gTouchX = tp.x; gTouchY = tp.y; }
         if (v.hold & VPAD_BUTTON_B) vpadHeld |= BTN_B;
         if (v.hold & VPAD_BUTTON_PLUS) vpadHeld |= BTN_PLUS;
+        if (v.hold & VPAD_BUTTON_Y) vpadHeld |= BTN_Y;
+            if (v.hold & VPAD_BUTTON_MINUS) vpadHeld |= BTN_MINUS;
+        if (v.leftStick.x < -0.6f) vpadHeld |= BTN_LEFT;
+        if (v.leftStick.x > 0.6f) vpadHeld |= BTN_RIGHT;
         if (v.leftStick.y > 0.6f) vpadHeld |= BTN_UP;
         if (v.leftStick.y < -0.6f) vpadHeld |= BTN_DOWN;
     } else if (verr == VPAD_READ_INVALID_CONTROLLER) {
@@ -207,10 +313,14 @@ static void pollInput(void) {
             if (h & WPAD_PRO_BUTTON_UP) held |= BTN_UP;
             if (h & WPAD_PRO_BUTTON_DOWN) held |= BTN_DOWN;
             if (h & WPAD_PRO_BUTTON_LEFT) held |= BTN_LEFT;
+            if (h & WPAD_PRO_STICK_L_EMULATION_LEFT) held |= BTN_LEFT;
             if (h & WPAD_PRO_BUTTON_RIGHT) held |= BTN_RIGHT;
+            if (h & WPAD_PRO_STICK_L_EMULATION_RIGHT) held |= BTN_RIGHT;
             if (h & WPAD_PRO_BUTTON_A) held |= BTN_A;
             if (h & WPAD_PRO_BUTTON_B) held |= BTN_B;
             if (h & WPAD_PRO_BUTTON_PLUS) held |= BTN_PLUS;
+            if (h & WPAD_PRO_BUTTON_Y) held |= BTN_Y;
+            if (h & WPAD_PRO_BUTTON_MINUS) held |= BTN_MINUS;
         } else {
             uint32_t h = k.hold;
             if (h & WPAD_BUTTON_UP) held |= BTN_UP;
@@ -220,22 +330,28 @@ static void pollInput(void) {
             if (h & WPAD_BUTTON_A) held |= BTN_A;
             if (h & WPAD_BUTTON_B) held |= BTN_B;
             if (h & WPAD_BUTTON_PLUS) held |= BTN_PLUS;
+            if (h & WPAD_BUTTON_1) held |= BTN_Y;
+            if (h & WPAD_BUTTON_MINUS) held |= BTN_MINUS;
             if (k.extensionType == WPAD_EXT_CLASSIC || k.extensionType == WPAD_EXT_MPLUS_CLASSIC) {
                 uint32_t c = k.classic.hold;
                 if (c & WPAD_CLASSIC_BUTTON_UP) held |= BTN_UP;
+                if (c & (WPAD_CLASSIC_BUTTON_LEFT | WPAD_CLASSIC_STICK_L_EMULATION_LEFT)) held |= BTN_LEFT;
+                if (c & (WPAD_CLASSIC_BUTTON_RIGHT | WPAD_CLASSIC_STICK_L_EMULATION_RIGHT)) held |= BTN_RIGHT;
                 if (c & WPAD_CLASSIC_BUTTON_DOWN) held |= BTN_DOWN;
                 if (c & WPAD_CLASSIC_BUTTON_A) held |= BTN_A;
                 if (c & WPAD_CLASSIC_BUTTON_B) held |= BTN_B;
                 if (c & WPAD_CLASSIC_BUTTON_PLUS) held |= BTN_PLUS;
+                if (c & WPAD_CLASSIC_BUTTON_Y) held |= BTN_Y;
+            if (c & WPAD_CLASSIC_BUTTON_MINUS) held |= BTN_MINUS;
             }
         }
     }
 
     gPressed = held & ~gHeld;
     // Held up/down repeats after 0.4 s, every 0.1 s (at 60 fps).
-    if (held & (BTN_UP | BTN_DOWN)) {
-        if (gPressed & (BTN_UP | BTN_DOWN)) gRepeatTimer = 24;
-        else if (--gRepeatTimer <= 0) { gPressed |= held & (BTN_UP | BTN_DOWN); gRepeatTimer = 6; }
+    if (held & (BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT)) {
+        if (gPressed & (BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT)) gRepeatTimer = 24;
+        else if (--gRepeatTimer <= 0) { gPressed |= held & (BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT); gRepeatTimer = 6; }
     }
     gHeld = held;
 }
@@ -369,6 +485,7 @@ typedef struct {
     int isWua;        // 0: folder in usb:/wiiu/games, 1: archive in usb:/wiiu/wua
     char folder[256]; // folder name in usb:/wiiu/games, or the archive's (file or chunk folder) in usb:/wiiu/wua
     char id[32];      // "[AKBE01]" in the folder name, or the title id
+    char id6[8];      // GameTDB ID, from meta.xml
     char name[256];   // meta.xml longname_en, or the folder name
     char problem[128];// why it can't be launched (empty if fine)
     int hasUpdate;    // update/ (0005000E title) present and matching: its code and content are used
@@ -623,6 +740,10 @@ static void scanFolders(void) {
                 snprintf(tid, sizeof tid, "%s", v);
                 if (!g->id[0]) snprintf(g->id, sizeof g->id, "%s", v);
             }
+            char code[32], company[16];
+            if (xmlValue(xml, "product_code", code, sizeof code) && xmlValue(xml, "company_code", company, sizeof company) &&
+                strlen(code) >= 4 && strlen(company) >= 2)
+                snprintf(g->id6, sizeof g->id6, "%.4s%.2s", code + strlen(code) - 4, company + strlen(company) - 2);
             free(xml);
         }
         if (!g->id[0]) snprintf(g->id, sizeof g->id, "game%d", gGameCount);
@@ -723,8 +844,10 @@ static int sendCodeDir(const char *codeDir, const char *rpxName) {
 }
 
 static char gError[2][256];
+static int gNotice; // the message screen is reporting success
 
 static int fail(const char *line1, const char *fmt, ...) {
+    gNotice = 0;
     snprintf(gError[0], sizeof gError[0], "%s", line1);
     va_list va;
     va_start(va, fmt);
@@ -1122,6 +1245,102 @@ static int launchGame(const Game *g) {
     return 0;
 }
 
+// ---------------------------------------------------------------- touch and settings
+
+// Swipe to scroll, tap a side case to move to it, tap the middle case to start it
+static void carouselTouch(int *sel) {
+    static int was, startX, startY, stepX, dragged;
+    if (gTouching) {
+        if (!was) { startX = stepX = gTouchX; startY = gTouchY; dragged = 0; }
+        if (abs(gTouchX - startX) > 30 || abs(gTouchY - startY) > 30) dragged = 1;
+        while (gTouchX - stepX > 110) { stepX += 110; if (*sel > 0) (*sel)--; }
+        while (stepX - gTouchX > 110) { stepX -= 110; if (*sel < gGameCount - 1) (*sel)++; }
+    } else if (was && !dragged && startY > 90 && startY < 590) {
+        if (startX < 470) { if (*sel > 0) (*sel)--; }
+        else if (startX > 810) { if (*sel < gGameCount - 1) (*sel)++; }
+        else gPressed |= BTN_A;
+    }
+    was = gTouching;
+}
+
+#define VIEW_FILE SD_ROOT "wiiu/usbloader/view.txt"
+
+static int loadView(void) {
+    FILE *f = fopen(VIEW_FILE, "rb");
+    if (!f) return 0;
+    int c = fgetc(f);
+    fclose(f);
+    return c == '1';
+}
+
+static void saveView(int carousel) {
+    mkdirs(SD_ROOT "wiiu/usbloader");
+    FILE *f = fopen(VIEW_FILE, "wb");
+    if (!f) return;
+    fputc(carousel ? '1' : '0', f);
+    fclose(f);
+}
+
+// ---------------------------------------------------------------- forwarders
+
+static int makeForwarder(const Game *g) {
+    if (g->problem[0]) return fail("This game folder is incomplete", "%s", g->problem);
+
+    char name[101];
+    size_t n = 0;
+    const char *s = g->name;
+    while (*s == '.' || *s == '_' || *s == ' ') s++; // the menu ignores such files
+    for (; *s && n + 1 < sizeof name; s++) {
+        unsigned char c = *s;
+        name[n++] = (c < 0x20 || strchr("\\/:*?\"<>|", c)) ? '-' : c;
+    }
+    // Don't cut a UTF-8 character in half
+    if (*s) while (n > 0 && ((unsigned char) *s & 0xC0) == 0x80) { n--; s--; }
+    name[n] = 0;
+
+    char target[512], metaDir[512], path[768], author[128] = "WiiU USB Loader";
+    snprintf(target, sizeof target, SD_ROOT "wiiu/apps/WiiUUSBLoader/%s - %s.wuhb", name, g->id);
+    char old[512]; // where earlier versions put forwarders: tidy that copy away
+    snprintf(old, sizeof old, SD_ROOT "wiiu/apps/%s - %s.wuhb", name, g->id);
+    snprintf(metaDir, sizeof metaDir, USB_GAMES "/%s/meta", g->folder);
+    snprintf(path, sizeof path, "%s/meta.xml", metaDir);
+    char *xml = readFile(path, 256 * 1024, NULL);
+    if (xml) {
+        char v[128];
+        if (xmlValue(xml, "publisher_en", v, sizeof v)) snprintf(author, sizeof author, "%s", v);
+        free(xml);
+    }
+    mkdirs(SD_ROOT "wiiu/apps/WiiUUSBLoader");
+    if (forwarderCreate(target, g->folder, g->name, author, metaDir) != 0)
+        return fail("Couldn't write the forwarder", "Check the SD card isn't full or locked.");
+    remove(old);
+    fail("Added to the Wii U Menu", "Close the loader to see %s.", g->name);
+    gNotice = 1;
+    return 0;
+}
+
+// The folder name a forwarder asked for, or empty
+static char gWanted[256];
+
+static void readLaunchArg(SYSDeserializeArg *arg, void *args) {
+    if (!_SYSDeserializeStandardArg(arg, (SYSStandardArgs *) args) && !strcmp(arg->argName, "sys:pack"))
+        SYSDeserializeSysArgsFromBlock(arg->data, arg->size, readLaunchArg, args);
+}
+
+// The argument is the app's path, a zero, then "usbgame:<folder>"
+static void readWantedGame(void) {
+    SYSStandardArgs args;
+    memset(&args, 0, sizeof args);
+    SYSDeserializeSysArgs(readLaunchArg, &args);
+    const char *data = (const char *) args.anchorData;
+    size_t size      = args.anchorSize;
+    if (!data || size > 0x1000) return;
+    size_t start = strnlen(data, size) + 1;
+    if (start + 8 >= size || strncmp(data + start, "usbgame:", 8)) return;
+    start += 8;
+    snprintf(gWanted, sizeof gWanted, "%.*s", (int) (size - start), data + start);
+}
+
 // ---------------------------------------------------------------- main
 
 enum { SCREEN_LIST, SCREEN_ERROR, SCREEN_LAUNCHING };
@@ -1180,6 +1399,27 @@ int main(int argc, char **argv) {
 
     int sel = 0, top = 0;
     const int rowH = 112, listY = 100, rows = 5;
+    int carousel = loadView();
+    carouselInit(gGameCount);
+    Uint32 loadStart = SDL_GetTicks();
+    int coversReady = 0;
+    carouselSetFont(gFontBig);
+    for (int i = 0; i < gGameCount; i++) carouselSetGame(i, gGames[i].id6, gGames[i].icon);
+    // Started from a forwarder: go straight to its game
+    readWantedGame();
+    if (screen == SCREEN_LIST && gWanted[0]) {
+        int i = 0;
+        while (i < gGameCount && strcmp(gGames[i].folder, gWanted)) i++;
+        if (i < gGameCount) {
+            sel    = i;
+            carouselStop();
+            screen = launchGame(&gGames[i]) == 0 ? SCREEN_LAUNCHING : SCREEN_ERROR;
+        } else {
+            fail("Game not found", "%s isn't on this USB drive.", gWanted);
+            screen = SCREEN_ERROR;
+        }
+    }
+
     int running = 1;
     while (running) {
         SDL_Event ev;
@@ -1189,23 +1429,72 @@ int main(int argc, char **argv) {
         if (!running) break;
         pollInput();
 
+        if (screen == SCREEN_LIST && carouselPlaying()) { // the case is opening: no other input until it's done
+            if (gPressed & BTN_B) carouselSkip();
+            drawFrame(NULL);
+            carouselDraw(gRen, sel);
+            drawText(gFont, WHITE, SCREEN_W / 2, 610, 1, 1180, "%s", gGames[sel].name);
+            SDL_RenderPresent(gRen);
+            if (carouselDone()) {
+                carouselReset();
+                carouselStop();
+                screen = launchGame(&gGames[sel]) == 0 ? SCREEN_LAUNCHING : SCREEN_ERROR;
+            }
+            continue;
+        }
+        if (screen == SCREEN_LIST && carousel && gGameCount && !coversReady) {
+            // hold the first frame until the covers round the selection are ready, so they don't pop in
+            carouselPrepare(gRen, sel);
+            if (carouselReadyAround(sel, 3) || SDL_GetTicks() - loadStart > 3000) coversReady = 1;
+            else {
+                drawFrame(NULL);
+                drawText(gFont, GREY, SCREEN_W / 2, SCREEN_H / 2 - 20, 1, 0, "Loading covers...");
+                SDL_RenderPresent(gRen);
+                continue;
+            }
+        }
         if (screen == SCREEN_LIST) {
             if (gGameCount) {
-                if (gPressed & BTN_UP) sel = (sel + gGameCount - 1) % gGameCount;
-                if (gPressed & BTN_DOWN) sel = (sel + 1) % gGameCount;
-                if (gPressed & BTN_LEFT) sel = sel - rows < 0 ? 0 : sel - rows;
-                if (gPressed & BTN_RIGHT) sel = sel + rows >= gGameCount ? gGameCount - 1 : sel + rows;
+                if (!carousel && (gPressed & BTN_UP)) sel = (sel + gGameCount - 1) % gGameCount;
+                if (!carousel && (gPressed & BTN_DOWN)) sel = (sel + 1) % gGameCount;
+                int step = carousel ? 1 : rows;
+                if (gPressed & BTN_LEFT) sel = sel - step < 0 ? 0 : sel - step;
+                if (gPressed & BTN_RIGHT) sel = sel + step >= gGameCount ? gGameCount - 1 : sel + step;
             }
             if (sel < top) top = sel;
             if (sel >= top + rows) top = sel - rows + 1;
 
+            if (gPressed & BTN_MINUS) {
+                carousel = !carousel;
+                saveView(carousel);
+            }
+            if (carousel && gGameCount) carouselTouch(&sel);
             if ((gPressed & BTN_A) && gGameCount) {
+                if (carousel && !gGames[sel].problem[0]) { carouselPlay(sel); continue; }
+                carouselStop();
                 if (launchGame(&gGames[sel]) == 0) screen = SCREEN_LAUNCHING;
                 else screen = SCREEN_ERROR;
                 continue;
             }
 
-            drawFrame("D-Pad: choose    A: start    HOME: exit");
+            if ((gPressed & BTN_Y) && gGameCount) {
+                makeForwarder(&gGames[sel]);
+                screen = SCREEN_ERROR; // shows either the error or the success notice
+                continue;
+            }
+
+            if (carousel && gGameCount) {
+                drawFrame("{LR} Choose    {A} Start    {Y} Add to Wii U Menu    {-} List view    {HOME} Exit");
+                carouselDraw(gRen, sel);
+                const Game *g = &gGames[sel];
+                drawText(gFont, g->problem[0] ? DIM : WHITE, SCREEN_W / 2, 610, 1, 1180, "%s", g->name);
+                if (!g->problem[0]) drawText(gFontSmall, DIM, SCREEN_W / 2, 650, 1, 1180, "ID: %s", g->id6);
+                if (g->problem[0]) drawText(gFontSmall, RED, SCREEN_W / 2, 650, 1, 1180, "%s", g->problem);
+                SDL_RenderPresent(gRen);
+                continue;
+            }
+
+            drawFrame("{DPAD} Choose    {A} Start    {Y} Add to Wii U Menu    {-} Cover view    {HOME} Exit");
             if (gPluginLoaded == 0) drawText(gFontSmall, RED, SCREEN_W - 40, SCREEN_H - 44, 2, 0, "WiiU USB Loader plugin not installed");
             else if (gPluginLoaded == 1) drawText(gFontSmall, GREEN, SCREEN_W - 40, SCREEN_H - 44, 2, 0, "Plugin installed");
             if (!gGameCount) {
@@ -1231,8 +1520,8 @@ int main(int argc, char **argv) {
             if (gGameCount > rows) drawText(gFontSmall, GREY, SCREEN_W - 40, 100, 2, 0, "%d / %d", sel + 1, gGameCount);
         } else if (screen == SCREEN_ERROR) {
             if (!fatalError && (gPressed & (BTN_B | BTN_A))) { screen = SCREEN_LIST; continue; }
-            drawFrame(fatalError ? "HOME: exit" : "B: back    HOME: exit");
-            drawText(gFont, RED, SCREEN_W / 2, 270, 1, 1180, "%s", gError[0]);
+            drawFrame(fatalError ? "{HOME} Exit" : "{B} Back    {HOME} Exit");
+            drawText(gFont, gNotice ? GREEN : RED, SCREEN_W / 2, 270, 1, 1180, "%s", gError[0]);
             drawText(gFontSmall, WHITE, SCREEN_W / 2, 340, 1, 1180, "%s", gError[1]);
         } else { // SCREEN_LAUNCHING: wait for the system to close this app
             drawFrame(NULL);
@@ -1241,6 +1530,7 @@ int main(int argc, char **argv) {
         SDL_RenderPresent(gRen);
     }
 
+    carouselStop();
     unmountUsb();
     if (gMochaOk) Mocha_DeInitLibrary();
     for (int i = 0; i < gGameCount; i++)
