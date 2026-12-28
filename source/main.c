@@ -1340,6 +1340,40 @@ static void coverFollow(int sel) {
     if (fabsf(sel - gCover) < 0.002f) gCover = sel;
 }
 
+// Left or right held down: the covers run past at a steady speed and settle when it's let go. Returns 1 while running.
+static int coverRun(int *sel) {
+    static int dir, frames, running;
+    static float speed; // covers per second
+    static Uint32 last;
+    Uint32 now = SDL_GetTicks();
+    float dt   = (now - last) / 1000.0f, end;
+    int want   = gTouching ? 0 : !!(gHeld & BTN_RIGHT) - !!(gHeld & BTN_LEFT);
+    last       = now;
+    if (dt > 0.05f) dt = 0.05f;
+    if (want != dir) {
+        if (running) { // let go: on to the next case, never back
+            *sel = (int) (dir > 0 ? ceilf(gCover - 0.2f) : floorf(gCover + 0.2f));
+            if (want) *sel += want; // straight into the other direction
+            if (*sel < 0) *sel = 0;
+            if (*sel > gGameCount - 1) *sel = gGameCount - 1;
+        }
+        dir     = want;
+        frames  = 0;
+        running = 0;
+        return 0;
+    }
+    end = dir > 0 ? gGameCount - 1 : 0;
+    if (!dir || ++frames < 18 || gCover == end) { running = 0; return 0; }
+    if (!running) speed = 5;
+    running     = 1;
+    gCoverGlide = 0;
+    speed += (13 - speed) * 2 * dt;
+    gCover += dir * speed * dt;
+    if ((end - gCover) * dir <= 0) gCover = end;
+    *sel = (int) lroundf(gCover);
+    return 1;
+}
+
 // Swipe to scroll, tap a side case to move to it, tap the middle case to start it
 static void carouselTouch(int *sel) {
     enum { CASE_W = 240 }; // finger movement for one case
@@ -1639,8 +1673,8 @@ int main(int argc, char **argv) {
                 gScrollFree = 0;
             }
             if (gGameCount) {
-                if (carousel) carouselTouch(&sel);
-                else listTouch(&sel);
+                if (carousel && !coverRun(&sel)) carouselTouch(&sel);
+                if (!carousel) listTouch(&sel);
                 listFollow(sel);
             }
             if ((gPressed & BTN_A) && gGameCount) {
@@ -1652,8 +1686,8 @@ int main(int argc, char **argv) {
             }
 
             // Y adds the selected game's shortcut, or removes the one it has. Looked up when the selection changes.
-            // Not while covers glide past: it reads the SD card, which would make them stutter.
-            if (gGameCount && shortcutSel != sel && (!carousel || !gCoverGlide || (gPressed & BTN_Y))) {
+            // Not while covers are moving: it reads the SD card, which would make them stutter.
+            if (gGameCount && shortcutSel != sel && (!carousel || fabsf(sel - gCover) < 0.01f || (gPressed & BTN_Y))) {
                 shortcut    = hasForwarder(&gGames[sel]);
                 shortcutSel = sel;
             }

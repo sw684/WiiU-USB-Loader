@@ -44,7 +44,7 @@ typedef struct {
 
 static Case *gCase;
 static int gCount;
-static SDL_atomic_t gSel, gQuit;
+static SDL_atomic_t gSel, gQuit, gMoving; // gMoving: covers are scrolling past
 static SDL_Thread *gThread[WORKERS];
 static SDL_mutex *gLock;   // which thread works on what
 static SDL_mutex *gDecode; // one image at a time in SDL_image: it decodes at full size, which can take tens of MB
@@ -192,13 +192,13 @@ static SDL_Surface *decodeJpg(const Buf *b, int tallW, int wideW) {
     jpeg_mem_src(&j, b->data, b->size);
     jpeg_read_header(&j, TRUE);
     int want          = j.image_width < j.image_height ? tallW : wideW;
-    j.out_color_space = JCS_RGB;
+    j.out_color_space = JCS_EXT_RGBA; // what textures use, so the drawing thread needn't convert it
     j.scale_denom     = 8;
     j.scale_num       = (8 * want + (int) j.image_width * 9 / 10) / (int) j.image_width; // eighths, rounded up unless just over
     if (j.scale_num < 1) j.scale_num = 1;
     if (j.scale_num > 8) j.scale_num = 8;
     jpeg_start_decompress(&j);
-    img = SDL_CreateRGBSurfaceWithFormat(0, j.output_width, j.output_height, 24, SDL_PIXELFORMAT_RGB24);
+    img = SDL_CreateRGBSurfaceWithFormat(0, j.output_width, j.output_height, 32, SDL_PIXELFORMAT_RGBA32);
     if (!img) longjmp(err.jump, 1);
     while (j.output_scanline < j.output_height) {
         JSAMPROW row = (JSAMPROW) img->pixels + j.output_scanline * img->pitch;
@@ -229,7 +229,7 @@ static SDL_Surface *shrink(const Buf *b, int tallW, int wideW, Uint32 format) {
 // Makes a cover ready to draw. Frees b->data.
 static int decode(Case *g, Buf *b) {
     SDL_Surface *img = decodeJpg(b, 512, 1024);
-    if (!img) img = shrink(b, 512, 1024, SDL_PIXELFORMAT_RGB24);
+    if (!img) img = shrink(b, 512, 1024, SDL_PIXELFORMAT_RGBA32);
     free(b->data);
     b->data = NULL;
     if (img) ready(g, img);
@@ -402,7 +402,8 @@ static int claim(Case **out) {
     // covers near the selection, then discs for it and its neighbours, then covers a little further out
     static const struct { int job, from, to; } order[] = {{JOB_COVER, 0, KEEP}, {JOB_DISC, 0, 2}, {JOB_PREFETCH, KEEP + 1, PREFETCH}};
     int sel = SDL_AtomicGet(&gSel);
-    for (int k = 0; k < 3; k++)
+    for (int k = 0; k < 3; k++) {
+        if (order[k].job == JOB_DISC && SDL_AtomicGet(&gMoving)) continue; // only for games stopped at
         for (int d = order[k].from; d <= order[k].to; d++)
             for (int s = -1; s <= 1; s += 2) {
                 int i = sel + s * d, job = order[k].job;
@@ -416,6 +417,7 @@ static int claim(Case **out) {
                 *out = g;
                 return job;
             }
+    }
     return JOB_NONE;
 }
 
@@ -805,11 +807,13 @@ static void upload(SDL_Renderer *ren, int sel, int budgetMs) {
     for (int i = 0; i < gCount; i++) {
         Case *g = &gCase[i];
         int ds  = SDL_AtomicGet(&g->dstate);
-        if (abs(i - sel) > 2 && ds == 3) {
-            SDL_DestroyTexture(g->disc);
-            g->disc = NULL;
+        if (abs(i - sel) > 2 && (ds == 3 || ds == 1)) {
+            if (g->disc) SDL_DestroyTexture(g->disc);
+            if (ds == 1) SDL_FreeSurface(g->dready);
+            g->disc   = NULL;
+            g->dready = NULL;
             SDL_AtomicSet(&g->dstate, 0);
-        } else if (ds == 1) {
+        } else if (ds == 1 && !SDL_AtomicGet(&gMoving)) {
             g->disc = SDL_CreateTextureFromSurface(ren, g->dready);
             SDL_FreeSurface(g->dready);
             g->dready = NULL;
@@ -848,9 +852,30 @@ static void upload(SDL_Renderer *ren, int sel, int budgetMs) {
 void carouselDraw(SDL_Renderer *ren, int sel, float pos) {
     static SDL_Texture *big;
     if (!gCount) return;
+    // How smoothly the covers scroll past, for the log
+    static float lastPos = -1, calm = 1; // calm: how much the middle case sways, none while moving
+    static Uint32 lastDraw, frames, slow, worst, worstUp, total;
+    Uint32 now = SDL_GetTicks(), took = now - lastDraw;
+    int moving = lastPos >= 0 && fabsf(pos - lastPos) > 0.03f;
+    if (moving && took < 1000) {
+        frames++;
+        total += took;
+        if (took > 20) slow++;
+        if (took > worst) worst = took;
+    } else if (frames) {
+        if (frames >= 30)
+            WHBLogPrintf("[covers] scrolled %u frames, %u ms each on average, %u over 20 ms, slowest %u ms, slowest texture %u ms",
+                         (unsigned) frames, (unsigned) (total / frames), (unsigned) slow, (unsigned) worst, (unsigned) worstUp);
+        frames = slow = worst = worstUp = total = 0;
+    }
+    lastPos  = pos;
+    lastDraw = now;
+    calm += ((moving ? 0 : 1) - calm) * (moving ? 0.3f : 0.05f);
+    SDL_AtomicSet(&gMoving, moving);
     SDL_AtomicSet(&gSel, sel);
     start();
     upload(ren, sel, 6);
+    if (SDL_GetTicks() - now > worstUp) worstUp = SDL_GetTicks() - now;
     if (!big) big = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, 2560, 1440);
     if (!big) return;
     SDL_SetTextureBlendMode(big, SDL_BLENDMODE_BLEND);
@@ -875,7 +900,7 @@ void carouselDraw(SDL_Renderer *ren, int sel, float pos) {
             if ((!d && s > 0) || i < 0 || i >= gCount) continue;
             if (fabsf(i - pos) > 3.4f) continue; // off the screen
             float off = i - pos, k = off < -1 ? -1 : off > 1 ? 1 : off;
-            float sway = 0.5f * sinf(SDL_GetTicks() / 1100.0f) * (1 - fabsf(k));
+            float sway = 0.5f * sinf(SDL_GetTicks() / 1100.0f) * (1 - fabsf(k)) * calm;
             float yaw = sway - 0.7f * k, cx = off * 0.55f + k * 0.3f;
             aOpen = aLift = aSpin = 0; aAlpha = aDiscAlpha = 1;
             if (gPlaying && i == sel) {
