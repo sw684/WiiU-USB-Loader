@@ -1,8 +1,8 @@
 // USB disk access for libfat in the drive's own sector size (512 or 4096 bytes).
 // libmocha's Mocha_usb_disc_interface always reads in 512-byte blocks, so a drive with 4K logical sectors (large
 // external drives often present those, which lets MBR and FAT32 go past 2 TB) would be read at the wrong offsets.
-// This is the same open/read code with a settable block size. findPartitionStart() picks the size that makes the
-// partition's FAT boot sector line up (usb_partition.c); usbDiscQuerySectorSize() asks IOSU first as a hint.
+// This is the same open/read code with a settable block size. usbListPartitions() picks the size that makes the
+// partition's boot sector line up (usb_partition.c); usbDiscQuerySectorSize() asks IOSU first as a hint.
 // Same file in the plugin and the launcher.
 #include "usb_disc.h"
 #include <coreinit/filesystem_fsa.h>
@@ -10,6 +10,7 @@
 #include <malloc.h>
 #include <mocha/fsa.h>
 #include <mocha/mocha.h>
+#include <stdio.h>
 #include <string.h>
 
 // coreinit's internal FSA request sender (same address libmocha uses)
@@ -17,7 +18,8 @@
 
 static int sFsa = -1, sDev = -1;
 static uint32_t sSectorSize = 512;
-static char sDevPath[16];
+static char sDevPath[16]; // the open drive
+static char sWanted[16];  // the drive to open, empty: the first one there is
 
 uint32_t usbDiscSectorSize(void) { return sSectorSize; }
 
@@ -26,6 +28,13 @@ void usbDiscSetSectorSize(uint32_t size) {
 }
 
 const char *usbDiscDevicePath(void) { return sDevPath; }
+
+static bool usb_shutdown(void);
+
+void usbDiscSelect(const char *device) {
+    usb_shutdown();
+    snprintf(sWanted, sizeof sWanted, "%s", device ? device : "");
+}
 
 static bool usb_startup(void) {
     if (sDev >= 0) return true;
@@ -38,12 +47,14 @@ static bool usb_startup(void) {
             return false;
         }
     }
-    static const char *const devs[] = {"/dev/usb01", "/dev/usb02"};
-    for (int i = 0; i < 2 && sDev < 0; i++) {
+    for (int i = 1; i <= USB_DISC_MAX && sDev < 0; i++) {
+        char dev[16];
         int32_t h = -1;
-        if (FSAEx_RawOpenEx(sFsa, devs[i], &h) >= 0) {
+        snprintf(dev, sizeof dev, "/dev/usb%02d", i);
+        if (sWanted[0] && strcmp(sWanted, dev) != 0) continue;
+        if (FSAEx_RawOpenEx(sFsa, dev, &h) >= 0) {
             sDev = h;
-            strcpy(sDevPath, devs[i]);
+            strcpy(sDevPath, dev);
         }
     }
     if (sDev < 0) {
@@ -67,6 +78,10 @@ static bool usb_shutdown(void) {
 
 static bool usb_readSectors(uint32_t sector, uint32_t numSectors, void *buffer) {
     return usb_isInserted() && FSAEx_RawReadEx(sFsa, buffer, sSectorSize, numSectors, sector, sDev) >= 0;
+}
+
+bool usbDiscRead(uint64_t sector, uint32_t count, void *buf) {
+    return usb_isInserted() && FSAEx_RawReadEx(sFsa, buf, sSectorSize, count, sector, sDev) >= 0;
 }
 
 static bool usb_writeSectors(uint32_t sector, uint32_t numSectors, const void *buffer) {

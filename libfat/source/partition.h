@@ -73,6 +73,8 @@ typedef struct {
 	char                  label[12];			// Volume label
 	void*                 dirIndex;			// USB Loadiine: name index of directories already searched (directory.c)
 	uint32_t              dirIndexBytes;
+	uint32_t              mountFreeCluster; // free space record when mounted: written back only if it changed
+	uint32_t              mountLastAllocCluster;
 } PARTITION;
 
 /*
@@ -85,6 +87,11 @@ Dismount the device and free all structures used.
 Will also attempt to synchronise all open files to disc.
 */
 void _FAT_partition_destructor (PARTITION* partition);
+
+/*
+Frees the partition without using the drive, its open files or its lock (fatForget)
+*/
+void _FAT_partition_forget (PARTITION* partition);
 
 /*
 Return the partition specified in a path, as taken from the devoptab.

@@ -118,29 +118,44 @@ bool fatMountSimple (const char* name, const DISC_INTERFACE* interface) {
 	return fatMount (name, interface, 0, DEFAULT_CACHE_PAGES, DEFAULT_SECTORS_PAGE);
 }
 
-void fatUnmount (const char* name) {
+// WiiU USB Loader: FindDevice() wants "name:". Without the colon it gives the default device, so unmounting did nothing,
+// and the next fatMount with that name kept using the old partition.
+static devoptab_t* _FAT_takeDevice (const char* name) {
+	char devname[10];
 	devoptab_t *devops;
-	PARTITION* partition;
+	size_t len = name ? strcspn(name, ":") : 0;
 
-	if(!name)
-		return;
+	if(!len || len > 8)
+		return NULL;
+	memcpy(devname, name, len);
+	strcpy(devname + len, ":");
+	if(FindDevice(devname) < 0)
+		return NULL;
 
-	devops = (devoptab_t*)GetDeviceOpTab (name);
+	// Perform a quick check to make sure we're dealing with a libfat controlled device
+	devops = (devoptab_t*)GetDeviceOpTab (devname);
+	if (!devops || devops->open_r != dotab_fat.open_r || RemoveDevice (devname) == -1)
+		return NULL;
+	return devops;
+}
+
+void fatUnmount (const char* name) {
+	devoptab_t *devops = _FAT_takeDevice (name);
 	if (!devops) {
 		return;
 	}
 
-	// Perform a quick check to make sure we're dealing with a libfat controlled device
-	if (devops->open_r != dotab_fat.open_r) {
+	_FAT_partition_destructor ((PARTITION*)devops->deviceData);
+	_FAT_mem_free (devops);
+}
+
+void fatForget (const char* name) {
+	devoptab_t *devops = _FAT_takeDevice (name);
+	if (!devops) {
 		return;
 	}
 
-	if (RemoveDevice (name) == -1) {
-		return;
-	}
-
-	partition = (PARTITION*)devops->deviceData;
-	_FAT_partition_destructor (partition);
+	_FAT_partition_forget ((PARTITION*)devops->deviceData);
 	_FAT_mem_free (devops);
 }
 

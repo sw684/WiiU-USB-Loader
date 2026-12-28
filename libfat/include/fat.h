@@ -97,6 +97,12 @@ If there are open files, it will attempt to synchronise them to disc.
 extern void fatUnmount (const char* name);
 
 /*
+WiiU USB Loader: drops the partition specified by name without touching the drive or its open files. For a mount left
+over from a process that has ended, whose files are gone. Nothing may have been written since the last close or sync.
+*/
+extern void fatForget (const char* name);
+
+/*
 Get Volume Label
 */
 extern void fatGetVolumeLabel (const char* name, char *label);

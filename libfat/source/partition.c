@@ -304,6 +304,8 @@ PARTITION* _FAT_partition_constructor_buf (const DISC_INTERFACE* disc, uint32_t 
 	partition->firstOpenFile = NULL;
 
 	_FAT_partition_readFSinfo(partition);
+	partition->mountFreeCluster = partition->fat.numberFreeCluster;
+	partition->mountLastAllocCluster = partition->fat.numberLastAllocCluster;
 
 	return partition;
 }
@@ -331,8 +333,9 @@ void _FAT_partition_destructor (PARTITION* partition) {
 		nextFile = nextFile->nextOpenFile;
 	}
 
-	// Write out the fs info sector
-	_FAT_partition_writeFSinfo(partition);
+	// Write out the fs info sector, if anything changed
+	if (partition->fat.numberFreeCluster != partition->mountFreeCluster || partition->fat.numberLastAllocCluster != partition->mountLastAllocCluster)
+		_FAT_partition_writeFSinfo(partition);
 
 	// Free memory used by the cache, writing it to disc at the same time
 	_FAT_cache_destructor (partition->cache);
@@ -343,6 +346,17 @@ void _FAT_partition_destructor (PARTITION* partition) {
 	_FAT_lock_deinit(&partition->lock);
 
 	// Free memory used by the partition
+	_FAT_mem_free (partition);
+}
+
+void _FAT_partition_forget (PARTITION* partition) {
+	unsigned int i;
+	// Not even the lock: a thread that has ended may still hold it
+	for (i = 0; i < partition->cache->numberOfPages; i++)
+		partition->cache->cacheEntries[i].dirty = false;
+	_FAT_cache_destructor (partition->cache);
+	_FAT_dirindex_clear (partition);
+	_FAT_lock_deinit(&partition->lock);
 	_FAT_mem_free (partition);
 }
 

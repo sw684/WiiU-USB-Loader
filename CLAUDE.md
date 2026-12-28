@@ -21,13 +21,13 @@ time (see "Code in IOSU"). It still works with the fork installed: then it uses 
    `00`, `01`, ... (`archivePath`; `usb:/wiiu/wua/`, used up to v0.9.1, is still read by the app and the plugin). The archive's root has one folder per title, `<title id>_v<version>` (base, update, DLC).
 2. On launch it empties `wiiu/usbloader/cache/` on the SD card and the USB drive, then lists `code/` with `update/code/` merged over it (same file name: the update wins). Where the code is read from:
    - Folder game: straight from its files on the USB drive. `sendCodeMap` sends the IOSU part (`ios/patch.c`) the sectors of every `.rpx` and `.rpl` (IPC command `0xE1`). It reads parts of each file through that map and returns checksums, which must match what libfat reads.
-   - WUA: `unpackToUsb` unpacks the `.rpx` and `.rpl` files to `usb:/wiiu/usbloader/cache/`, then does the same with those.
+   - WUA: `unpackToUsb` unpacks the `.rpx` and `.rpl` files to `usb:/wiiu/usbloader/cache/`, then does the same with those (FAT32). On NTFS, where no files can be made, `unpackToFree` writes them to clusters marked as free and leaves them marked so; only the map knows about them.
    - Fallback for both (no free space, any error): copied to `sd:/wiiu/usbloader/cache/`.
 
    The files must stay while the game runs: games load some `.rpl` files after the start.
 3. It reads the game's `cos.xml` memory values and sends them, with the cache path on the SD card (or `@usb`: use the map) and `.rpx` name, to the IOSU part (put there first by `iosPatchInstall`; IPC command `0xE0`, payload starts with magic `COS1`).
 4. It writes `sd:/wiiu/usbloader/pending.txt` (line 1: game folder or archive name, line 2: title id, line 3: options;
-   see `launchGame`: `wua=<base title folder>` marks a WUA) and launches Daily Log.
+   see `launchGame`: `wua=<base title folder>` marks a WUA, `drive=<partition>` is the USB partition in use) and launches Daily Log.
 5. The IOSU part serves the game's `.rpx` and `.rpl` files from there instead of Daily Log's code, and gives the process the game's memory layout and SDK version.
 6. The plugin sees `pending.txt` at app start, deletes it, mounts the USB drive and redirects `/vol/content` (update on top), DLC and `/vol/save` (to `sd:/wiiu/usbloader/saves/<id>`) through Aroma's ContentRedirectionModule.
 
@@ -53,9 +53,16 @@ time (see "Code in IOSU"). It still works with the fork installed: then it uses 
 - `source/carousel.*`: the cover view. Four threads fetch GameTDB art (it limits the speed of each connection, not the
   total) into `sd:/wiiu/usbloader/art/covers/` and `discs/`. JPGs are kept as they are and decoded at reduced size by
   libjpeg each time (`decodeJpg`). `main.c` has the touch code.
+- The chosen partition is in `sd:/wiiu/usbloader/drive.txt` (no file: automatic). It's recognized by serial number, start
+  and size, not by port. A chosen drive that's missing is an error: never fall back to another one.
 - `source/forwarder_create.*`, `source/wuhb.*`, `forwarder/`: Wii U Menu shortcuts, small `.wuhb` files that start the app
   with `usbgame:<folder or WUA name>`.
-- `source/usb_disc.*`, `usb_partition.*`: libfat disc interface over libmocha's raw USB access, and MBR partition lookup. The plugin has identical copies: change both.
+- `source/usb_disc.*`, `usb_partition.*`: libfat disc interface over libmocha's raw USB access, and the list of drives and partitions (MBR with logical ones,
+  GPT, none). Listing only reads: libfat can write free space info when it mounts, so only the partition in use is mounted. The plugin has identical copies: change both.
+- `source/ntfs.*`: a read-only NTFS reader of our own (portable C, no writing code at all; `ntfsCheckFree` refuses to look for
+  free space on a drive with an open journal or the check flag set, keep that), `ntfs_dev.*` the newlib device
+  on top, with a lock. `usb_partition.*` picks it or libfat (`usbMountPartition`, `usbFileExtents`). The plugin has
+  identical copies: change both. `ntfs.c` never trusts an offset from the drive; test changes with Windows-made images.
 - `wua/`: the WUA reader. `wua.c` (format, zstd, block cache; no allocation after open), `wua_source.c` (chunks as one
   file), `fat_direct.c` (jumps read straight from the sectors: libfat's seek walks the cluster chain, ~40 ms each),
   `wua_readahead.c` (background reads, plugin only). The plugin has an identical copy: change both.
@@ -95,12 +102,12 @@ There is no emulator path; test on real hardware running Aroma.
 
 - A black screen without sound: first check which screen the game was told to play on (TV with no HDMI connected).
 - Games with an update could crash on some launches because a folder was listed twice: see the plugin's CLAUDE.md.
-- USB drives must be FAT32 with an MBR partition table. 4K-sector drives work (the disc interface reads in the drive's own sector size).
+- USB drives must be FAT32 or NTFS with an MBR partition table. 4K-sector drives work (the disc interface reads in the drive's own sector size).
 - Big games (BotW: Actor/Pack, Model, Terrain/A/MainField have thousands of files each) were slow because FAT has no
   directory index: libfat now keeps a name index per directory (`libfat/README.md`). The plugin mounts with a 1 MB
   cache (`usbMountFat(..., 32)`), the app with 256 KB.
 - Folder names up to 254 characters work (libfat's limit). Name buffers are 256 and path buffers 512.
-- The app writes to the USB drive only in `usb:/wiiu/usbloader/cache/` (and libfat updates FSInfo when it unmounts).
+- The app writes to the USB drive only in `usb:/wiiu/usbloader/cache/`, on NTFS only to free clusters (and libfat updates FSInfo when it unmounts).
   Finding the first free cluster took 30 seconds on a 4 TB drive whose FSInfo hint was no good; see `libfat/README.md`.
 - Read and write whole files on the SD card with one `open`/`read`/`write`; many small calls (`SDL_SaveBMP`, row by row) are
   very slow. Don't touch the SD card in frames that animate.

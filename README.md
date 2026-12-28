@@ -8,7 +8,7 @@
 > **AI disclosure:** the code was written by an AI (Anthropic's Claude). `libfat/` is an existing library with
 > AI-written patches ([libfat/README.md](libfat/README.md)).
 
-Run Wii U games, with their updates and DLC, from a **FAT32 USB drive** on [Aroma](https://aroma.foryour.cafe/).
+Run Wii U games, with their updates and DLC, from a **FAT32 or NTFS USB drive** on [Aroma](https://aroma.foryour.cafe/).
 Games are plain folders on the drive (Loadiine style) or `.wua` files (Cemu's compressed archive format), which are
 read directly without unpacking them. Saves go to the SD card.
 
@@ -22,9 +22,9 @@ You need both parts:
 ## Requirements
 
 - A Wii U on an up-to-date **Aroma** (firmware 5.5.x, Mocha v0.2.5 or later) with an SD card.
-- A USB drive formatted **FAT32** with an **MBR** partition table (not GPT or exFAT). Drives over 32 GB need a tool
-  such as *guiformat* to format as FAT32. Up to 2 TB with 512-byte sectors, 16 TB with 4K sectors (detected
-  automatically).
+- A USB drive formatted **FAT32** or **NTFS** (not exFAT) with an **MBR** partition table. For FAT32, drives over 32 GB
+  need a tool such as *guiformat*. Up to 2 TB with 512-byte sectors, 16 TB with 4K sectors (detected automatically).
+  See [FAT32 or NTFS](#fat32-or-ntfs).
 - **Daily Log** (a built-in system app): games run in its place, so don't delete it.
 - Your own game dumps (`code` / `content` / `meta`), and optionally their update and DLC, or your own `.wua` files.
 
@@ -42,6 +42,18 @@ the normal one back. The app still works if you leave the modified one in place.
 
 The app adds the code it needs to the console's memory when you start a game. Nothing is installed for that, and it's
 gone when the console is turned off. If it doesn't recognize your version of Mocha, it says so and changes nothing.
+
+## FAT32 or NTFS
+
+The loader doesn't create or change any files on an NTFS drive. Compared with FAT32:
+
+- `.wua` files of 4 GiB and more work as they are, without splitting them.
+- A `.wua` game's code is unpacked to free space on the drive, without making a file of it. That space stays free for
+  Windows, but deleted files can't be recovered from it anymore. If the drive wasn't removed safely from Windows, needs a
+  check, or is too full, the SD card is used instead.
+- Turn off Windows' *Compress this drive* and *Encrypt contents* for the games: such files can't be read, and the app
+  greys out a game when it notices.
+- Use *Safely Remove* in Windows before you unplug the drive, or recent changes may be missing on the console.
 
 ## Games on the USB drive
 
@@ -64,7 +76,7 @@ of the title id), or the game is greyed out with the reason.
 ### .wua files
 
 A WUA holds the base game and, if you added them in Cemu, its update and DLC; all are used automatically. FAT32 can't
-hold files of 4 GiB or more, so bigger ones are split into chunks. [`tools/split-wua.py`](tools/split-wua.py) (Python 3.6+) copies and splits
+hold files of 4 GiB or more, so for a FAT32 drive bigger ones are split into chunks. [`tools/split-wua.py`](tools/split-wua.py) (Python 3.6+) copies and splits
 them for you: `python split-wua.py "Breath of the Wild.wua" E:\`
 
 On Windows you can also drop `.wua` files on [`tools/split-wua-drop.bat`](tools/split-wua-drop.bat), which needs
@@ -80,10 +92,24 @@ A `.wua` game's code is first unpacked to a temporary folder there, `usb:/wiiu/u
 every launch: don't unplug the drive while it does that. If either isn't possible (no free space on the drive, for example), the code is copied to the SD card instead. Saves go to
 `sd:/wiiu/usbloader/saves/<title id>/`, kept apart from installed copies of the same game.
 
+### Choosing the USB drive
+
+With several USB drives or partitions, press **+** to see them all and choose the one to read games from. The choice is
+remembered, also if you move the drive to another USB port. If that drive isn't connected, the app says so instead of
+using another one.
+
+**Automatic** (the default) uses the first FAT32 or NTFS partition that has a `wiiu/games` folder. Partitions in other formats
+are listed but can't be used. Press **Y** there to search again after connecting a drive.
+
+The Wii U Menu doesn't like two USB drives being connected at once. Either connect the second one while the app is open
+and unplug it before you go back to the menu, or swap drives and leave the setting on **Automatic**. Never unplug a drive
+while a game is running from it.
+
 ### Wii U Menu shortcuts
 
 Press **Y** on a game to put it on the Wii U Menu, and **Y** again to remove it. Shortcuts are files in
 `sd:/wiiu/apps/WiiUUSBLoader/`: if the game is no longer on the drive, delete its file there.
+A shortcut looks for its game on the drive chosen in the app.
 
 ### Cover art
 

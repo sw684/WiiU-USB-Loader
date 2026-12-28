@@ -11,6 +11,7 @@
 #include "forwarder_create.h"
 #include "carousel.h"
 #include "ios_patch.h"
+#include "ntfs_dev.h"
 #include "usb_disc.h"
 #include "usb_partition.h"
 #include "wua.h"
@@ -224,11 +225,16 @@ static void drawHint(const char *hint) {
     }
 }
 
+static int gPluginLoaded = -1;  // -1: not checked yet
+static char gDriveName[40];     // the drive in use, for the header
+
 static void drawFrame(const char *hint) {
     fillRect(0, 0, SCREEN_W, SCREEN_H, 18, 22, 30);
     fillRect(0, 0, SCREEN_W, 80, 30, 38, 52);
     drawText(gFontBig, WHITE, 40, 16, 0, 0, "WiiU USB Loader");
-    drawText(gFontSmall, GREY, SCREEN_W - 40, 30, 2, 0, "games from usb:/wiiu/games  -  " APP_VERSION);
+    drawText(gFontSmall, GREY, SCREEN_W - 40, gPluginLoaded < 0 ? 26 : 8, 2, 0, "%s%s" APP_VERSION, gDriveName, gDriveName[0] ? "  -  " : "");
+    if (gPluginLoaded == 0) drawText(gFontSmall, RED, SCREEN_W - 40, 42, 2, 0, "WiiU USB Loader plugin not installed");
+    else if (gPluginLoaded == 1) drawText(gFontSmall, GREEN, SCREEN_W - 40, 42, 2, 0, "Plugin installed");
     fillRect(0, SCREEN_H - 56, SCREEN_W, 56, 30, 38, 52);
     if (hint) drawHint(hint);
 }
@@ -466,6 +472,9 @@ typedef struct {
 
 static Game *gGames;
 static int gGameCount;
+
+static UsbPartition gDrives[USB_MAX_PARTITIONS];
+static int gDriveCount, gDrive = -1; // gDrive: the one in use
 
 static void gameIdFromFolder(const char *folder, char *out, size_t outSize) {
     const char *a = strrchr(folder, '['), *b = a ? strchr(a, ']') : NULL;
@@ -719,7 +728,9 @@ static void scanFolders(void) {
 
         char path[512], tid[32] = "";
         snprintf(path, sizeof path, USB_GAMES "/%s/meta/meta.xml", g->folder);
+        errno     = 0;
         char *xml = readFile(path, 256 * 1024, NULL);
+        if (!xml && errno == ENOTSUP) snprintf(g->problem, sizeof g->problem, "compressed or encrypted by Windows: turn that off");
         if (xml) {
             char v[256];
             if (xmlValue(xml, "longname_en", v, sizeof v)) snprintf(g->name, sizeof g->name, "%s", v);
@@ -733,7 +744,7 @@ static void scanFolders(void) {
         if (!g->id[0]) snprintf(g->id, sizeof g->id, "game%d", gGameCount);
 
         snprintf(path, sizeof path, USB_GAMES "/%s/code", g->folder);
-        if (!isDir(path)) snprintf(g->problem, sizeof g->problem, "no code/ folder");
+        if (!g->problem[0] && !isDir(path)) snprintf(g->problem, sizeof g->problem, "no code/ folder");
         snprintf(path, sizeof path, USB_GAMES "/%s/content", g->folder);
         if (!g->problem[0] && !isDir(path)) snprintf(g->problem, sizeof g->problem, "no content/ folder");
         snprintf(path, sizeof path, USB_GAMES "/%s/update", g->folder);
@@ -758,7 +769,7 @@ static void scanGames(void) {
 
 // ---------------------------------------------------------------- environment checks
 
-static int gMochaOk, gUsbMounted, gPluginLoaded = -1; // -1: couldn't check
+static int gMochaOk, gUsbMounted;
 
 // The plugin loads at boot from Aroma's plugins folder. (Asking Aroma which plugins are loaded needs the
 // homebrew_wupsbackend module, which this Aroma doesn't have: linking it made the launcher fail to load, 160-2203.)
@@ -769,8 +780,8 @@ static void checkPlugin(void) {
 
 static void unmountUsb(void) {
     if (!gUsbMounted) return;
-    fatUnmount("usb");
-    UsbLdr_usb_disc_interface.shutdown(); // fatUnmount doesn't release the USB handles
+    usbUnmount("usb");
+    UsbLdr_usb_disc_interface.shutdown(); // unmounting doesn't release the USB handles
     gUsbMounted = 0;
 }
 
@@ -864,6 +875,7 @@ typedef struct {
     uint64_t size;
     const char *dir; // folder games: where the file is
     int32_t node;    // WUA: its node in the archive
+    uint32_t sector; // unpacked to free space on an NTFS drive: where, else 0
 } CodeEntry;
 typedef struct { CodeEntry *e; int n, cap, fromUpdate; uint64_t total; } CodeList;
 
@@ -887,6 +899,7 @@ static int addCode(CodeList *l, const char *name, uint64_t size, const char *dir
     l->e[i].size = size;
     l->e[i].dir  = dir;
     l->e[i].node = node;
+    l->e[i].sector = 0;
     l->total += size;
     l->fromUpdate += fromUpdate;
     return 0;
@@ -926,7 +939,7 @@ static int sendCodeMap(const CodeList *l) {
     static uint32_t sums[MAP_MAX_FILES];
     static FAT_EXTENT ext[MAP_MAX_EXTENTS];
     static USBLDRMapExtent mapExt[MAP_MAX_EXTENTS];
-    static uint8_t sector[4096];
+    static uint8_t sector[4096] __attribute__((aligned(0x40)));
     OSTime t0 = OSGetTime();
     memset(&in, 0, sizeof in);
     memset(out, 0, sizeof out);
@@ -946,21 +959,27 @@ static int sendCodeMap(const CodeList *l) {
             return -1;
         }
         char path[768];
-        snprintf(path, sizeof path, "%s/%s", c->dir, c->name);
-        FILE *f = fopen(path, "rb");
-        if (!f) return -1;
-        __handle *h   = __get_handle(fileno(f));
-        uint32_t bps  = 0;
-        int n         = h ? fatFileExtents(h->fileStruct, ext, MAP_MAX_EXTENTS - ne, &bps, NULL) : -1;
+        FILE *f = NULL;
+        if (!c->sector) {
+            snprintf(path, sizeof path, "%s/%s", c->dir, c->name);
+            f = fopen(path, "rb");
+            if (!f) return -1;
+        }
+        __handle *h   = f ? __get_handle(fileno(f)) : NULL;
+        uint32_t bps  = ss;
+        int n         = !f && ne < MAP_MAX_EXTENTS ? 1 : h ? usbFileExtents(devoptab_list[h->device], h->fileStruct, ext, MAP_MAX_EXTENTS - ne, &bps) : -1;
         uint32_t sum  = 0x811C9DC5;
         int ok        = n > 0 && bps == ss;
+        if (!f) ext[0] = (FAT_EXTENT){0, c->sector, (c->size + ss - 1) / ss};
+        for (int k = 0; ok && k < n; k++) ok = ext[k].sector + ext[k].sectors <= 0xFFFFFFFFu; // the map has 32-bit sectors
         for (int k = 0; ok && k <= n; k++) {
             uint32_t pos = k < n ? (uint32_t) ext[k].fileOffset : (uint32_t) (c->size - 1) / ss * ss;
             size_t want  = c->size - pos < ss ? (size_t) (c->size - pos) : ss;
-            ok           = fseek(f, (long) pos, SEEK_SET) == 0 && fread(sector, 1, want, f) == want;
+            ok           = f ? fseek(f, (long) pos, SEEK_SET) == 0 && fread(sector, 1, want, f) == want
+                             : usbDiscRead(c->sector + pos / ss, 1, sector);
             if (ok) sum = fnv(sum, sector, want);
         }
-        fclose(f);
+        if (f) fclose(f);
         if (!ok) {
             LOG("code map: can't map %s (%d extents, %lu-byte sectors), copying instead", c->name, n, (unsigned long) bps);
             return -1;
@@ -994,9 +1013,67 @@ static int sendCodeMap(const CodeList *l) {
     return ok ? 0 : -1;
 }
 
+static int isCode(const char *name) { // .rpx or .rpl
+    size_t len = strlen(name);
+    return len >= 5 && (strcasecmp(name + len - 4, ".rpx") == 0 || strcasecmp(name + len - 4, ".rpl") == 0);
+}
+
+// The same for an NTFS drive, where no files can be made: the code goes to free space, which stays marked as free. The
+// game reads it by sector (sendCodeMap) and nothing else writes to the drive meanwhile, so it needs no more than that.
+// Only if the drive was left in order (ntfsCheckFree); otherwise what looks free may not be.
+static int unpackToFree(const Game *g, CodeList *l, void *buf, size_t bufSize) {
+    static uint64_t bytes[MAP_MAX_FILES];
+    static uint32_t at[MAP_MAX_FILES];
+    const uint32_t ss = usbDiscSectorSize();
+    OSTime t0 = OSGetTime();
+    int n = 0, ok = 1;
+    for (int i = 0; i < l->n; i++) {
+        if (!isCode(l->e[i].name)) continue;
+        if (n == MAP_MAX_FILES || !l->e[i].size || l->e[i].size > 0x40000000) return -1;
+        bytes[n++] = l->e[i].size;
+    }
+    drawProgress(g, "Unpacking game code to the USB drive...", 0, l->total);
+    int e = n ? ntfsFreeSpace("usb", bytes, at, n) : -ENOENT;
+    if (e) {
+        LOG("USB free space: can't be used, %s (%d)", e == -EBUSY ? "the drive wasn't removed safely from Windows, or needs a check" :
+            e == -ENOSPC ? "not enough of it" : "error", e);
+        return -1;
+    }
+    OSTime t1     = OSGetTime();
+    uint64_t done = 0;
+    for (int i = 0, k = 0; i < l->n && ok; i++) {
+        CodeEntry *c = &l->e[i];
+        if (!isCode(c->name)) continue;
+        for (uint64_t o = 0; ok && o < c->size;) {
+            // Whole blocks, so every write starts at a sector. wuaRead can return less than asked for.
+            size_t want = c->size - o < bufSize ? (size_t) (c->size - o) : bufSize, have = 0;
+            while (have < want) {
+                int64_t r = wuaRead(gWua, c->node, o + have, (uint8_t *) buf + have, want - have);
+                if (r <= 0) break;
+                have += (size_t) r;
+            }
+            uint32_t count = (uint32_t) ((want + ss - 1) / ss);
+            ok = have == want;
+            if (ok) memset((uint8_t *) buf + want, 0, count * ss - want);
+            ok = ok && UsbLdr_usb_disc_interface.writeSectors(at[k] + (uint32_t) (o / ss), count, buf);
+            o += want;
+            done += want;
+            drawProgress(g, "Unpacking game code to the USB drive...", done, l->total);
+        }
+        if (!ok) LOG("USB free space: writing %s failed", c->name);
+        c->sector = at[k++];
+    }
+    LOG("USB free space: found in %llu ms at sector %lu, %llu bytes in %llu ms", (unsigned long long) OSTicksToMilliseconds(t1 - t0),
+        (unsigned long) at[0], (unsigned long long) done, (unsigned long long) OSTicksToMilliseconds(OSGetTime() - t1));
+    if (ok && sendCodeMap(l) == 0) return 0;
+    for (int i = 0; i < l->n; i++) l->e[i].sector = 0;
+    return -1;
+}
+
 // Unpacks a WUA's .rpx and .rpl files to the temporary folder on the USB drive and sends their map to the IOSU part.
 // Returns 0 if the code can be read from there. Otherwise the folder is removed again and the code goes to the SD card.
 static int unpackToUsb(const Game *g, CodeList *l, void *buf, size_t bufSize) {
+    if (gDrives[gDrive].fs == USB_FS_NTFS) return unpackToFree(g, l, buf, bufSize);
     struct statvfs vfs;
     if (statvfs("usb:/", &vfs) != 0 || (uint64_t) vfs.f_bfree * vfs.f_frsize < l->total + 64 * 1024 * 1024) {
         LOG("USB temp folder: not enough free space on the drive");
@@ -1210,7 +1287,10 @@ static int launchGame(const Game *g) {
     // Line 1: folder or archive name, line 2: id (save folder), line 3: space-separated options for the plugin:
     //   folder: "update" (merge update/content), "dlc=<title id>,<version>,<group id>"
     //   WUA:    "wua=<base title folder>", "update=<title folder>", the same dlc=, and "dlcdir=<title folder>"
-    fprintf(pf, "%s\n%s\n", g->folder, g->id);
+    //   both:   "drive=<partition>": the one this app uses (usbPartitionToText)
+    char drive[USB_PARTITION_TEXT];
+    usbPartitionToText(&gDrives[gDrive], drive, sizeof drive);
+    fprintf(pf, "%s\n%s\ndrive=%s ", g->folder, g->id, drive);
     if (g->isWua) fprintf(pf, "wua=%s ", g->wuaBase);
     if (g->hasUpdate) fprintf(pf, g->isWua ? "update=%s " : "update ", g->wuaUpd);
     if (g->hasDlc) fprintf(pf, "dlc=%s,%s,%s ", g->dlcTid, g->dlcVer, g->dlcGroup);
@@ -1388,7 +1468,7 @@ static void carouselTouch(int *sel) {
             target = roundf(gCover + speed / slow);
             if (target < 0) target = 0;
             if (target > gGameCount - 1) target = gGameCount - 1;
-        } else if (was && startY > 90 && startY < 590) {
+        } else if (was && startY > 90 && startY < COVER_TITLE_Y) {
             if (startX < 470) { if (*sel > 0) (*sel)--; }
             else if (startX > 810) { if (*sel < gGameCount - 1) (*sel)++; }
             else gPressed |= BTN_A;
@@ -1418,6 +1498,125 @@ static void saveView(int carousel) {
     if (!f) return;
     fputc(carousel ? '1' : '0', f);
     fclose(f);
+}
+
+// ---------------------------------------------------------------- choosing the drive
+
+#define DRIVE_FILE SD_ROOT "wiiu/usbloader/drive.txt" // the chosen partition; no file: detected automatically
+
+static char gDriveChoice[USB_PARTITION_TEXT]; // empty: automatic
+
+static void loadDriveChoice(void) {
+    FILE *f = fopen(DRIVE_FILE, "rb");
+    if (!f) return;
+    if (!fgets(gDriveChoice, sizeof gDriveChoice, f)) gDriveChoice[0] = 0;
+    fclose(f);
+    gDriveChoice[strcspn(gDriveChoice, "\r\n")] = 0;
+    UsbPartition p;
+    if (!usbPartitionFromText(gDriveChoice, &p)) gDriveChoice[0] = 0;
+}
+
+static void saveDriveChoice(const UsbPartition *p) { // NULL: automatic
+    gDriveChoice[0] = 0;
+    if (p) usbPartitionToText(p, gDriveChoice, sizeof gDriveChoice);
+    if (!p) {
+        remove(DRIVE_FILE);
+        return;
+    }
+    mkdirs(SD_ROOT "wiiu/usbloader");
+    FILE *f = fopen(DRIVE_FILE, "wb");
+    if (!f) { LOG("can't write drive.txt (errno %d)", errno); return; }
+    fputs(gDriveChoice, f);
+    fclose(f);
+}
+
+// "Drive 1, partition 2", or only "Drive 1" if it isn't partitioned
+static void driveNumber(const UsbPartition *p, char *out, size_t size) {
+    int n = 0;
+    for (const UsbPartition *q = gDrives; q <= p; q++) n += q == gDrives || strcmp(q->device, q[-1].device) != 0;
+    if (p->number) snprintf(out, size, "Drive %d, partition %d", n, p->number);
+    else snprintf(out, size, "Drive %d", n);
+}
+
+static void clearGames(void) {
+    carouselClear();
+    for (int i = 0; i < gGameCount; i++)
+        if (gGames[i].icon) SDL_DestroyTexture(gGames[i].icon);
+    gGameCount = 0;
+}
+
+// Mounts the chosen (or detected) partition and lists its games. search: look for connected drives first.
+static int openDrive(int search) {
+    OSTime t0 = OSGetTime();
+    clearGames();
+    unmountUsb();
+    gDrive        = -1;
+    gDriveName[0] = 0;
+    if (search) {
+        gDriveCount = usbListPartitions(gDrives, USB_MAX_PARTITIONS);
+        LOG("%d partitions found in %lu ms", gDriveCount, (unsigned long) OSTicksToMilliseconds(OSGetTime() - t0));
+    }
+    if (!gDriveCount) return fail("No USB drive found", "Connect a FAT32 or NTFS USB drive with games in /wiiu/games, then search again.");
+    int i;
+    if (gDriveChoice[0]) {
+        UsbPartition want;
+        i = usbPartitionFromText(gDriveChoice, &want) ? usbFindPartition(gDrives, gDriveCount, &want) : -1;
+        if (i < 0) return fail("The USB drive you chose isn't connected", "Connect it and search again, or choose another one.");
+    } else {
+        i = usbAutoPartition(gDrives, gDriveCount);
+        if (i < 0) return fail("Can't read the USB drive", "It must be formatted FAT32 or NTFS, with an MBR partition table.");
+    }
+    if (!usbMountPartition("usb", &gDrives[i], 8)) // 256 KB cache: the app only lists folders
+        return fail("Can't read the USB drive", "It must be formatted FAT32 or NTFS, with an MBR partition table.");
+    gUsbMounted = 1;
+    gDrive      = i;
+    if (gDrives[i].label[0]) snprintf(gDriveName, sizeof gDriveName, "%s", gDrives[i].label);
+    else driveNumber(&gDrives[i], gDriveName, sizeof gDriveName);
+    t0 = OSGetTime();
+    scanGames();
+    LOG("%d games found in %lu ms on %s partition %d (%s, %lu-byte sectors), plugin loaded: %d", gGameCount,
+        (unsigned long) OSTicksToMilliseconds(OSGetTime() - t0), gDrives[i].device, gDrives[i].number,
+        gDriveChoice[0] ? "chosen" : "automatic", (unsigned long) gDrives[i].sectorSize, gPluginLoaded);
+    if (!isDir(USB_GAMES) && !isDir(USB_WUA)) return fail("No games folder on the USB drive", "Put game folders and .wua files in usb:/wiiu/games/.");
+    return 0;
+}
+
+static void setUpCovers(void) {
+    carouselInit(gGameCount);
+    for (int i = 0; i < gGameCount; i++) carouselSetGame(i, gGames[i].id6, gGames[i].icon, gGames[i].isWua);
+}
+
+enum { DRIVE_Y = 104, DRIVE_H = 92, DRIVE_ROWS = 6 }; // the drive screen's layout
+
+static void drawDrives(int row, int top) { // row 0 is automatic, then the partitions
+    drawFrame("{DPAD} Choose    {A} Use    {Y} Search again    {B} Back    {HOME} Exit");
+    drawText(gFont, WHITE, SCREEN_W / 2, 22, 1, 0, "USB drives");
+    for (int i = top; i <= gDriveCount && i < top + DRIVE_ROWS; i++) {
+        const int y     = DRIVE_Y + (i - top) * DRIVE_H;
+        const int inUse = i ? gDriveChoice[0] && gDrive == i - 1 : !gDriveChoice[0];
+        if (i == row) fillRect(30, y, SCREEN_W - 60, DRIVE_H - 8, 45, 70, 115);
+        if (inUse) fillRect(30, y, 8, DRIVE_H - 8, 120, 220, 140);
+        if (!i) {
+            const int a = usbAutoPartition(gDrives, gDriveCount);
+            char now[40] = "no usable drive found";
+            if (a >= 0) driveNumber(&gDrives[a], now, sizeof now);
+            drawText(gFont, WHITE, 60, y + 6, 0, 0, "Automatic");
+            drawText(gFontSmall, GREY, 60, y + 48, 0, 0, "The first partition with a wiiu/games folder  -  now: %s", now);
+            continue;
+        }
+        const UsbPartition *p = &gDrives[i - 1];
+        static const char *const fs[] = {"unknown format", "FAT32", "exFAT", "NTFS"};
+        char number[40], size[24] = "";
+        driveNumber(p, number, sizeof number);
+        const uint64_t tenths = p->total * p->sectorSize / 100000000; // of a GB, counted like on the box
+        if (tenths >= 100) snprintf(size, sizeof size, "%llu GB  -  ", (unsigned long long) (tenths / 10));
+        else if (tenths) snprintf(size, sizeof size, "%llu.%llu GB  -  ", (unsigned long long) (tenths / 10), (unsigned long long) (tenths % 10));
+        const int usable = usbUsable(p);
+        drawText(gFont, usable ? WHITE : DIM, 60, y + 6, 0, 0, "%s%s%s", p->label, p->label[0] ? "  -  " : "", number);
+        drawText(gFontSmall, usable ? GREY : DIM, 60, y + 48, 0, 0, "%s%s%s", size, fs[p->fs],
+                 !usable ? "  -  can't be used, it must be FAT32 or NTFS" : p->hasGames ? "  -  has a wiiu/games folder" : "");
+    }
+    if (gDriveCount + 1 > DRIVE_ROWS) drawText(gFontSmall, GREY, SCREEN_W - 50, DRIVE_Y + 6, 2, 0, "%d / %d", row + 1, gDriveCount + 1);
 }
 
 // ---------------------------------------------------------------- forwarders
@@ -1522,7 +1721,7 @@ static void readWantedGame(void) {
 
 // ---------------------------------------------------------------- main
 
-enum { SCREEN_LIST, SCREEN_ERROR, SCREEN_LAUNCHING };
+enum { SCREEN_LIST, SCREEN_ERROR, SCREEN_LAUNCHING, SCREEN_DRIVES };
 
 int main(int argc, char **argv) {
     (void) argc;
@@ -1552,39 +1751,24 @@ int main(int argc, char **argv) {
     checkPlugin();
     MochaUtilsStatus mres = Mocha_InitLibrary();
     gMochaOk              = mres == MOCHA_RESULT_SUCCESS;
-    const DISC_INTERFACE *usb = &UsbLdr_usb_disc_interface;
+    loadDriveChoice();
+    int noDrive = 0; // the drive can't be used: only the drive screen helps
     if (!gMochaOk) {
         fail("Mocha isn't running", "WiiU USB Loader needs Aroma (%s).", Mocha_GetStatusStr(mres));
         screen = SCREEN_ERROR;
-    } else if (!usb->startup() || !usb->isInserted()) {
-        fail("No USB drive found", "Connect a FAT32 (MBR) USB drive with games in /wiiu/games, then restart.");
-        screen = SCREEN_ERROR;
-    } else if (!usbMountFat("usb", usb, 8)) { // 256 KB cache: the app only lists folders
-        usb->shutdown();
-        fail("Can't read the USB drive", "It must be formatted FAT32 with an MBR partition table.");
-        screen = SCREEN_ERROR;
-    } else {
-        gUsbMounted = 1;
-        OSTime scanStart = OSGetTime();
-        scanGames();
-        LOG("%d games found in %lu ms (%lu-byte sectors), plugin loaded: %d", gGameCount,
-            (unsigned long) OSTicksToMilliseconds(OSGetTime() - scanStart), (unsigned long) usbDiscSectorSize(), gPluginLoaded);
-        if (!isDir(USB_GAMES) && !isDir(USB_WUA)) {
-            fail("No games folder on the USB drive", "Put game folders and .wua files in usb:/wiiu/games/.");
-            screen = SCREEN_ERROR;
-        }
+    } else if (openDrive(1) != 0) {
+        noDrive = 1;
+        screen  = SCREEN_ERROR;
     }
-    int fatalError = screen == SCREEN_ERROR; // startup errors can't be dismissed back to an empty list
-
     int sel = 0;
     const int rowH = ROW_H, listY = LIST_Y, rows = ROWS;
     int carousel = loadView();
-    carouselInit(gGameCount);
+    setUpCovers();
     Uint32 loadStart = SDL_GetTicks();
     int coversReady = 0;
     int shortcut = 0, shortcutSel = -1; // whether game number shortcutSel is on the Wii U Menu
     carouselSetFont(gFontBig);
-    for (int i = 0; i < gGameCount; i++) carouselSetGame(i, gGames[i].id6, gGames[i].icon, gGames[i].isWua);
+    int driveRow = 0, driveTop = 0;
     // Started from a forwarder: go straight to its game
     readWantedGame();
     if (screen == SCREEN_LIST && gWanted[0]) {
@@ -1595,7 +1779,7 @@ int main(int argc, char **argv) {
             carouselStop();
             screen = launchGame(&gGames[i]) == 0 ? SCREEN_LAUNCHING : SCREEN_ERROR;
         } else {
-            fail("Game not found", "%s isn't on this USB drive.", gWanted);
+            fail("Game not found", "%s isn't on this USB drive. Press + to choose another one.", gWanted);
             screen = SCREEN_ERROR;
         }
     }
@@ -1614,13 +1798,62 @@ int main(int argc, char **argv) {
             drawFrame(NULL);
             coverFollow(sel);
             carouselDraw(gRen, sel, gCover);
-            drawText(gFont, WHITE, SCREEN_W / 2, 610, 1, 1180, "%s", gGames[sel].name);
             SDL_RenderPresent(gRen);
             if (carouselDone()) {
                 carouselReset();
                 carouselStop();
                 screen = launchGame(&gGames[sel]) == 0 ? SCREEN_LAUNCHING : SCREEN_ERROR;
             }
+            continue;
+        }
+        if ((screen == SCREEN_LIST || screen == SCREEN_ERROR) && (gPressed & BTN_PLUS) && gMochaOk) {
+            carouselStop();
+            driveRow = gDriveChoice[0] && gDrive >= 0 ? gDrive + 1 : 0;
+            screen   = SCREEN_DRIVES;
+            continue;
+        }
+        if (screen == SCREEN_DRIVES) {
+            static int wasTouching;
+            if (gTouching && !wasTouching && gTouchY >= DRIVE_Y && gTouchY < DRIVE_Y + DRIVE_ROWS * DRIVE_H) { // tap: select, again: use
+                int i = driveTop + (gTouchY - DRIVE_Y) / DRIVE_H;
+                if (i == driveRow) gPressed |= BTN_A;
+                else if (i <= gDriveCount) driveRow = i;
+            }
+            wasTouching = gTouching;
+            if (gPressed & BTN_UP) driveRow = (driveRow + gDriveCount) % (gDriveCount + 1);
+            if (gPressed & BTN_DOWN) driveRow = (driveRow + 1) % (gDriveCount + 1);
+            if (driveTop > driveRow) driveTop = driveRow;
+            if (driveTop < driveRow - DRIVE_ROWS + 1) driveTop = driveRow - DRIVE_ROWS + 1;
+            const int search = (gPressed & BTN_Y) != 0;
+            const int use    = !search && (gPressed & BTN_A) && (!driveRow || usbUsable(&gDrives[driveRow - 1]));
+            if (search || use) {
+                drawFrame(NULL);
+                drawText(gFont, GREY, SCREEN_W / 2, SCREEN_H / 2 - 20, 1, 0, search ? "Searching for USB drives..." : "Reading the USB drive...");
+                SDL_RenderPresent(gRen);
+                if (use && gUsbMounted && gDrives[gDrive].fs == USB_FS_FAT) rmTree(USB_CACHE); // a WUA's unpacked code: the next launch only empties the new drive's
+                if (use) saveDriveChoice(driveRow ? &gDrives[driveRow - 1] : NULL);
+                noDrive = openDrive(search) != 0;
+                setUpCovers();
+                sel         = 0;
+                gScroll     = gScrollSpeed = 0;
+                gScrollFree = 0;
+                gCover      = 0;
+                gCoverGlide = 0;
+                shortcutSel = -1;
+                coversReady = 0;
+                if (driveRow > gDriveCount) driveRow = 0;
+                driveTop = 0;
+                if (use) screen = noDrive ? SCREEN_ERROR : SCREEN_LIST;
+                loadStart = SDL_GetTicks();
+                continue;
+            }
+            if (gPressed & BTN_B) {
+                screen    = noDrive ? SCREEN_ERROR : SCREEN_LIST;
+                loadStart = SDL_GetTicks();
+                continue;
+            }
+            drawDrives(driveRow, driveTop);
+            SDL_RenderPresent(gRen);
             continue;
         }
         if (screen == SCREEN_LIST && carousel && gGameCount && !coversReady) {
@@ -1678,21 +1911,19 @@ int main(int argc, char **argv) {
             }
 
             if (carousel && gGameCount) {
-                drawFrame(shortcut ? "{LR} Choose    {A} Start    {Y} Remove shortcut    {-} List view    {HOME} Exit"
-                                   : "{LR} Choose    {A} Start    {Y} Add to Wii U Menu    {-} List view    {HOME} Exit");
+                drawFrame(shortcut ? "{LR} Choose    {A} Start    {Y} Remove shortcut    {-} List view    {+} Drives    {HOME} Exit"
+                                   : "{LR} Choose    {A} Start    {Y} Add to Wii U Menu    {-} List view    {+} Drives    {HOME} Exit");
                 carouselDraw(gRen, sel, gCover);
                 const Game *g = &gGames[sel];
-                drawText(gFont, g->problem[0] ? DIM : WHITE, SCREEN_W / 2, 610, 1, 1180, "%s", g->name);
-                if (!g->problem[0]) drawText(gFontSmall, DIM, SCREEN_W / 2, 650, 1, 1180, "%s  -  ID: %s", g->isWua ? "WUA" : "Folder", g->id6);
-                if (g->problem[0]) drawText(gFontSmall, RED, SCREEN_W / 2, 650, 1, 1180, "%s", g->problem);
+                drawText(gFont, g->problem[0] ? DIM : WHITE, SCREEN_W / 2, COVER_TITLE_Y, 1, 1180, "%s", g->name);
+                if (!g->problem[0]) drawText(gFontSmall, DIM, SCREEN_W / 2, COVER_TITLE_Y + 40, 1, 1180, "%s  -  ID: %s", g->isWua ? "WUA" : "Folder", g->id6);
+                if (g->problem[0]) drawText(gFontSmall, RED, SCREEN_W / 2, COVER_TITLE_Y + 40, 1, 1180, "%s", g->problem);
                 SDL_RenderPresent(gRen);
                 continue;
             }
 
-            drawFrame(shortcut ? "{DPAD} Choose    {A} Start    {Y} Remove shortcut    {-} Cover view    {HOME} Exit"
-                               : "{DPAD} Choose    {A} Start    {Y} Add to Wii U Menu    {-} Cover view    {HOME} Exit");
-            if (gPluginLoaded == 0) drawText(gFontSmall, RED, SCREEN_W - 40, SCREEN_H - 44, 2, 0, "WiiU USB Loader plugin not installed");
-            else if (gPluginLoaded == 1) drawText(gFontSmall, GREEN, SCREEN_W - 40, SCREEN_H - 44, 2, 0, "Plugin installed");
+            drawFrame(shortcut ? "{DPAD} Choose    {A} Start    {Y} Remove shortcut    {-} Cover view    {+} Drives    {HOME} Exit"
+                               : "{DPAD} Choose    {A} Start    {Y} Add to Wii U Menu    {-} Cover view    {+} Drives    {HOME} Exit");
             if (!gGameCount) {
                 drawText(gFont, WHITE, SCREEN_W / 2, 260, 1, 0, "No games found");
                 drawText(gFontSmall, GREY, SCREEN_W / 2, 320, 1, 0, "Put each game in usb:/wiiu/games/<Name [ID]>/");
@@ -1724,8 +1955,9 @@ int main(int argc, char **argv) {
                 fillRect(SCREEN_W - 18, LIST_Y + (int) ((track - bar) * gScroll / ((gGameCount - ROWS) * ROW_H)), 6, bar, 95, 110, 135);
             }
         } else if (screen == SCREEN_ERROR) {
-            if (!fatalError && (gPressed & (BTN_B | BTN_A))) { screen = SCREEN_LIST; continue; }
-            drawFrame(fatalError ? "{HOME} Exit" : "{B} Back    {HOME} Exit");
+            const int stay = noDrive || !gMochaOk; // nothing to go back to
+            if (!stay && (gPressed & (BTN_B | BTN_A))) { screen = SCREEN_LIST; continue; }
+            drawFrame(!gMochaOk ? "{HOME} Exit" : noDrive ? "{+} USB drives    {HOME} Exit" : "{B} Back    {HOME} Exit");
             drawText(gFont, gNotice ? GREEN : RED, SCREEN_W / 2, 270, 1, 1180, "%s", gError[0]);
             drawText(gFontSmall, WHITE, SCREEN_W / 2, 340, 1, 1180, "%s", gError[1]);
         } else { // SCREEN_LAUNCHING: wait for the system to close this app

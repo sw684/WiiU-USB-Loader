@@ -22,6 +22,10 @@
 #define DISCS  ART "/discs"
 #define NEAR 4    // cases drawn either side of the selection
 #define KEEP 8     // covers held in memory either side of the selection (about 17 in all)
+// Where the cases are on screen: between the bar at the top (80) and the game's title (COVER_TITLE_Y), also while they sway
+#define CENTER_Y 331
+#define FOCAL    850.0f
+#define SPREAD   (1000.0f / FOCAL) // keeps the cases as far apart as with a focal length of 1000
 #define WORKERS 4   // downloads at once: GameTDB limits the speed of each, not of all together
 #define PREFETCH 75 // covers saved to the SD card ahead of time, so scrolling stays smooth; not held in memory
 
@@ -53,6 +57,7 @@ static void start(void);
 void carouselInit(int count) {
     gCase  = calloc(count ? count : 1, sizeof(Case));
     gCount = gCase ? count : 0;
+    if (gLock) return; // the rest once only
     curl_global_init(CURL_GLOBAL_DEFAULT);
     IMG_Init(IMG_INIT_JPG | IMG_INIT_PNG); // here, as it isn't safe to do from several threads
     gLock   = SDL_CreateMutex();
@@ -450,6 +455,20 @@ void carouselStop(void) {
     }
 }
 
+void carouselClear(void) {
+    carouselStop();
+    carouselReset();
+    for (int i = 0; i < gCount; i++) {
+        if (gCase[i].cover) SDL_DestroyTexture(gCase[i].cover);
+        if (gCase[i].disc) SDL_DestroyTexture(gCase[i].disc);
+        SDL_FreeSurface(gCase[i].ready); // NULL is fine
+        SDL_FreeSurface(gCase[i].dready);
+    }
+    free(gCase);
+    gCase  = NULL;
+    gCount = 0;
+}
+
 // Animation state: gPlaying is the opening sequence, a* describe the case being drawn right now
 static float gUvRot, gAlphaMul = 1;
 static float aOpen, aLift, aSpin, aAlpha = 1, aDiscAlpha = 1;
@@ -480,8 +499,8 @@ static void face(SDL_Renderer *ren, SDL_Texture *tex, float u0, float u1, const 
             float x = o[0] + r[0] * a, y = o[1] - h * b, z = o[2] + r[2] * a;
             float X = x * c + z * s + cx, Z = -x * s + z * c + cz;
             SDL_Vertex *p  = &v[j * (N + 1) + i];
-            p->position.x  = 2 * (640 + 1000 * X / Z); // drawn at twice the size, then shrunk
-            p->position.y  = 2 * (350 - 1000 * y / Z);
+            p->position.x  = 2 * (640 + FOCAL * X / Z); // drawn at twice the size, then shrunk
+            p->position.y  = 2 * (CENTER_Y - FOCAL * y / Z);
             p->color       = col;
             p->tex_coord.x = u0 + (u1 - u0) * a;
             p->tex_coord.y = b;
@@ -521,8 +540,8 @@ static void rimBand(SDL_Renderer *ren, float W, float H, float R, float z0, floa
             float z = i ? z1 : z0;
             float X = x * c + z * s + cx, Z = -x * s + z * c + cz;
             SDL_Vertex *p = &v[j * 2 + i];
-            p->position.x = 2 * (640 + 1000 * X / Z);
-            p->position.y = 2 * (350 - 1000 * y / Z);
+            p->position.x = 2 * (640 + FOCAL * X / Z);
+            p->position.y = 2 * (CENTER_Y - FOCAL * y / Z);
             p->color      = col;
             p->tex_coord.x = p->tex_coord.y = 0;
         }
@@ -536,8 +555,8 @@ static void rimBand(SDL_Renderer *ren, float W, float H, float R, float z0, floa
 
 static int toScreen(float lx, float ly, float lz, float yaw, float cx, float cz, SDL_FPoint *out) {
     float c = cosf(yaw), sn = sinf(yaw), X = lx * c + lz * sn + cx, Z = -lx * sn + lz * c + cz;
-    out->x = 2 * (640 + 1000 * X / Z);
-    out->y = 2 * (350 - 1000 * ly / Z);
+    out->x = 2 * (640 + FOCAL * X / Z);
+    out->y = 2 * (CENTER_Y - FOCAL * ly / Z);
     return Z > 0.2f;
 }
 
@@ -901,7 +920,7 @@ void carouselDraw(SDL_Renderer *ren, int sel, float pos) {
             if (fabsf(i - pos) > 3.4f) continue; // off the screen
             float off = i - pos, k = off < -1 ? -1 : off > 1 ? 1 : off;
             float sway = 0.5f * sinf(SDL_GetTicks() / 1100.0f) * (1 - fabsf(k)) * calm;
-            float yaw = sway - 0.7f * k, cx = off * 0.55f + k * 0.3f;
+            float yaw = sway - 0.7f * k, cx = (off * 0.55f + k * 0.3f) * SPREAD;
             aOpen = aLift = aSpin = 0; aAlpha = aDiscAlpha = 1;
             if (gPlaying && i == sel) {
                 aOpen = ease01(t / 0.9f); aLift = ease01((t - 0.75f) / 0.7f); aSpin = gSpinAngle;

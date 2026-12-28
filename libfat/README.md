@@ -16,6 +16,8 @@ built automatically by the top-level Makefile. Changes for WiiU USB Loader:
   aren't there, need no disc access. Anything that changes a directory entry drops the indexes.
 - `source/extents.c` (and `include/fat.h`): `fatFileExtents` lists the sectors an open file occupies and
   `fatFileSetPosition` seeks with that list, for fast jumps in multi-GB `.wua` chunks.
+- `source/libfat.c`, `source/partition.c`: `fatUnmount` works with a name without a colon (it did nothing before) and writes
+  the free space record only if it changed. `fatForget` drops a mount left over from a process that has ended.
 - `source/mem_allocate.h`: `_FAT_mem_align` returns 64-byte aligned memory on Wii U (IOS needs it for USB reads).
 - `include/iosuhax_disc_interface.h`: maps the libiosuhax disc interface names to libmocha's.
 
