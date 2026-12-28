@@ -88,14 +88,27 @@ Press **Y** on a game to put it on the Wii U Menu, and **Y** again to remove it.
 
 ### Cover art
 
-Press **-** to switch between the list and the cover view. Box and disc art is downloaded from
-[GameTDB](https://www.gametdb.com/) and kept in `sd:/wiiu/usbloader/covers/`.
+Press **-** to switch between the list and the cover view. Box and disc art is downloaded once from
+[GameTDB](https://www.gametdb.com/) and kept on the SD card, so it also works offline afterwards.
 
-Without internet on the console, download the *Covers* (`coverM`) and *Original Discs* (`discM`) zips for your region from
-[GameTDB's Wii U downloads](https://www.gametdb.com/WiiU/Downloads) and unzip them to the root of the SD card
-(`wiiu/coverM/US/`, `wiiu/discM/US/`...). They're used before anything is downloaded, and only have front covers.
-For a full cover, save it as `<game ID>.jpg` in `sd:/wiiu/usbloader/covers/` (the ID is shown under the game in the cover
-view), and delete `<game ID>.bmp` there if it exists.
+**Adding your own:** put the images in `sd:/wiiu/usbloader/covers/`, named with the game's ID. The ID is shown under the
+game in the cover view (`AKBE01` in these examples).
+
+```
+sd:/wiiu/usbloader/covers/
+    AKBE01.jpg         cover: the full wrap (back, spine and front in one wide image) or only the front
+    AKBE01-disc.png    disc
+    AKBE01.bmp         made by the app from the cover, and used from then on
+```
+
+- To replace a cover the app already has, delete the game's `.bmp`, `-hq.jpg` and `-f2.jpg` files, then add your `.jpg`.
+- `.none` files mark art that GameTDB doesn't have. Delete one to make the app search again.
+- A game's folder and `.wua` copies share the same art. The app never deletes art of games you remove.
+
+**Without internet on the console:** download the *Covers* (`coverM`) and *Original Discs* (`discM`) zips for your region
+from [GameTDB's Wii U downloads](https://www.gametdb.com/WiiU/Downloads) and unzip them to the root of the SD card, with
+nothing to rename (`sd:/wiiu/coverM/US/AKBE01.jpg`, `sd:/wiiu/discM/US/AKBE01.png`). They only have front covers, and are
+used instead of downloading, even with internet.
 
 ## Building
 
