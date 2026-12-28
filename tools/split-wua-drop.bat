@@ -123,5 +123,5 @@ foreach ($job in $jobs) {
 }
 Write-Host ''
 Write-Host "Done. The files are in $out"
-Write-Host 'Copy everything in that folder to wiiu\wua\ on the USB drive.'
+Write-Host 'Copy everything in that folder to wiiu\games\ on the USB drive.'
 exit 0

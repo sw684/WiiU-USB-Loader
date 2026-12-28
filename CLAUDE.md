@@ -15,8 +15,8 @@ All three are needed, and a change often spans more than one. Keep the version t
 ## How a launch works
 
 1. The app lists games in `usb:/wiiu/games/<folder>/` (each has `code/ content/ meta/`, optionally `update/` and `dlc/` with the same layout).
-   It also lists `.wua` archives (Cemu's ZArchive) in `usb:/wiiu/wua/`: a file, or a folder `Game.wua/` of chunks `00`,
-   `01`, ... The archive's root has one folder per title, `<title id>_v<version>` (base, update, DLC).
+   It also lists `.wua` archives (Cemu's ZArchive) in the same folder: a file, or a folder `Game.wua/` of chunks
+   `00`, `01`, ... (`archivePath`; `usb:/wiiu/wua/`, used up to v0.9.1, is still read by the app and the plugin). The archive's root has one folder per title, `<title id>_v<version>` (base, update, DLC).
 2. On launch it empties `wiiu/usbloader/cache/` on the SD card and the USB drive, then lists `code/` with `update/code/` merged over it (same file name: the update wins). Where the code is read from:
    - Folder game: straight from its files on the USB drive. `sendCodeMap` sends the Mocha fork the sectors of every `.rpx` and `.rpl` (IPC command `0xE1`). The fork reads parts of each file through that map and returns checksums, which must match what libfat reads.
    - WUA: `unpackToUsb` unpacks the `.rpx` and `.rpl` files to `usb:/wiiu/usbloader/cache/`, then does the same with those.

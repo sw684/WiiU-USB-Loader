@@ -1,6 +1,6 @@
 // WiiU USB Loader launcher (phase 5).
-// Lists the games on a FAT32 USB drive (read with libfat over Mocha's raw USB access): folders in usb:/wiiu/games, and
-// .wua archives in usb:/wiiu/wua (one file, or a folder Game.wua/ of chunks 00, 01, ... when bigger than FAT32
+// Lists the games on a FAT32 USB drive (read with libfat over Mocha's raw USB access): folders and .wua
+// archives in usb:/wiiu/games (an archive is one file, or a folder Game.wua/ of chunks 00, 01, ... when bigger than FAT32
 // allows). Shows their name and icon from meta/, and launches the chosen one:
 //   1. empty sd:/wiiu/usbloader/cache, then copy its code/ folder to cache/<ID>/code; with an update/ folder,
 //      update/code is merged over it into cache/<ID>/code-v<update version> (from a WUA: the same, extracted)
@@ -47,7 +47,7 @@
 
 #define APP_VERSION "v0.9.1" // keep in step with the plugin and the release tag
 #define USB_GAMES "usb:/wiiu/games"
-#define USB_WUA   "usb:/wiiu/wua"
+#define USB_WUA   "usb:/wiiu/wua" // where archives went up to v0.9.1: still read
 #define SD_ROOT   "fs:/vol/external01/"
 #define CACHE_DIR "wiiu/usbloader/cache" // relative to SD root (Mocha takes SD-relative paths)
 #define USB_CACHE "usb:/" CACHE_DIR       // a WUA's unpacked code, read by the Mocha fork through a map (sendCodeMap)
@@ -261,7 +261,7 @@ static void drawFrame(const char *hint) {
     fillRect(0, 0, SCREEN_W, SCREEN_H, 18, 22, 30);
     fillRect(0, 0, SCREEN_W, 80, 30, 38, 52);
     drawText(gFontBig, WHITE, 40, 16, 0, 0, "WiiU USB Loader");
-    drawText(gFontSmall, GREY, SCREEN_W - 40, 30, 2, 0, "games from usb:/wiiu/games and usb:/wiiu/wua  -  " APP_VERSION);
+    drawText(gFontSmall, GREY, SCREEN_W - 40, 30, 2, 0, "games from usb:/wiiu/games  -  " APP_VERSION);
     fillRect(0, SCREEN_H - 56, SCREEN_W, 56, 30, 38, 52);
     if (hint) drawHint(hint);
 }
@@ -483,8 +483,8 @@ static SDL_Texture *loadTga(unsigned char *d, size_t size) { // takes ownership 
 // ---------------------------------------------------------------- game list
 
 typedef struct {
-    int isWua;        // 0: folder in usb:/wiiu/games, 1: archive in usb:/wiiu/wua
-    char folder[256]; // folder name in usb:/wiiu/games, or the archive's (file or chunk folder) in usb:/wiiu/wua
+    int isWua;        // 0: folder of files, 1: .wua archive
+    char folder[256]; // name in usb:/wiiu/games: the game's folder, or the archive (file or chunk folder)
     char id[32];      // "[AKBE01]" in the folder name, or the title id
     char id6[8];      // GameTDB ID, from meta.xml
     char name[256];   // meta.xml longname_en, or the folder name
@@ -568,10 +568,17 @@ static void closeArchive(void) {
     if (gSrc.count) wuaSourceClose(&gSrc);
 }
 
+// Where an archive is: usb:/wiiu/games, or else the folder used before. The plugin looks in the same order.
+static void archivePath(const char *archive, char *out, size_t size) {
+    struct stat st;
+    snprintf(out, size, USB_GAMES "/%s", archive);
+    if (stat(out, &st) != 0) snprintf(out, size, USB_WUA "/%s", archive);
+}
+
 static int openArchive(const char *archive, char *err, size_t errSize) {
     char path[512];
     closeArchive();
-    snprintf(path, sizeof path, USB_WUA "/%s", archive);
+    archivePath(archive, path, sizeof path);
     if (wuaSourceOpen(&gSrc, path, err, errSize) != 0) return -1;
     // The app reads meta files and copies code/: a small block cache is enough; 1 MiB reads for the copy.
     gWua = wuaOpen(wuaSourceRead, &gSrc, gSrc.total, 4, WUA_RAW_BATCH, err, errSize);
@@ -686,13 +693,16 @@ static void readId6(Game *g, const char *xml) {
         snprintf(g->id6, sizeof g->id6, "%.4s%.2s", code + strlen(code) - 4, company + strlen(company) - 2);
 }
 
-static void scanWuas(void) {
-    DIR *d = opendir(USB_WUA);
+static void scanWuas(const char *dir) {
+    DIR *d = opendir(dir);
     if (!d) return;
     gWuaDirectReads = 0; // the scan reads only a few small files: no need to map the chunks' sectors
     struct dirent *e;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.' || !endsWithWua(e->d_name)) continue;
+        int listed = 0; // the same archive in both folders: only the first is used
+        for (int i = 0; i < gGameCount && !listed; i++) listed = gGames[i].isWua && !strcasecmp(gGames[i].folder, e->d_name);
+        if (listed) continue;
         Game *g = newGame();
         if (!g) break;
         g->isWua = 1;
@@ -733,7 +743,7 @@ static void scanFolders(void) {
     if (!d) return;
     struct dirent *e;
     while ((e = readdir(d))) {
-        if (e->d_name[0] == '.' || e->d_type != DT_DIR) continue;
+        if (e->d_name[0] == '.' || e->d_type != DT_DIR || endsWithWua(e->d_name)) continue; // Game.wua/ holds chunks
         Game *g = newGame();
         if (!g) break;
         snprintf(g->folder, sizeof g->folder, "%s", e->d_name);
@@ -774,7 +784,8 @@ static void scanFolders(void) {
 
 static void scanGames(void) {
     scanFolders();
-    scanWuas();
+    scanWuas(USB_GAMES);
+    scanWuas(USB_WUA);
     if (gGameCount > 1) qsort(gGames, gGameCount, sizeof(Game), cmpGames);
 }
 
@@ -1592,7 +1603,7 @@ int main(int argc, char **argv) {
         LOG("%d games found in %lu ms (%lu-byte sectors), plugin loaded: %d", gGameCount,
             (unsigned long) OSTicksToMilliseconds(OSGetTime() - scanStart), (unsigned long) usbDiscSectorSize(), gPluginLoaded);
         if (!isDir(USB_GAMES) && !isDir(USB_WUA)) {
-            fail("No games folder on the USB drive", "Put game folders in usb:/wiiu/games/ or .wua files in usb:/wiiu/wua/.");
+            fail("No games folder on the USB drive", "Put game folders and .wua files in usb:/wiiu/games/.");
             screen = SCREEN_ERROR;
         }
     }
@@ -1718,7 +1729,7 @@ int main(int argc, char **argv) {
             if (!gGameCount) {
                 drawText(gFont, WHITE, SCREEN_W / 2, 260, 1, 0, "No games found");
                 drawText(gFontSmall, GREY, SCREEN_W / 2, 320, 1, 0, "Put each game in usb:/wiiu/games/<Name [ID]>/");
-                drawText(gFontSmall, GREY, SCREEN_W / 2, 356, 1, 0, "(code, content and meta), or as a .wua in usb:/wiiu/wua/.");
+                drawText(gFontSmall, GREY, SCREEN_W / 2, 356, 1, 0, "(code, content and meta), or a .wua file in usb:/wiiu/games/.");
             }
             SDL_Rect area = {0, LIST_Y - 8, SCREEN_W, ROWS * ROW_H + 8}; // rows slide under the bars at the top and bottom
             SDL_RenderSetClipRect(gRen, &area);

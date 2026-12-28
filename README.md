@@ -52,26 +52,24 @@ usb:/wiiu/games/
             code/  content/  meta/
         dlc/                 optional (title id 0005000C...)
             code/  content/  meta/
-```
-
-The update and DLC must belong to the same game (same last 8 digits of the title id), or the game is greyed out
-with the reason.
-
-### .wua files
-
-```
-usb:/wiiu/wua/
-    Mario Kart 8.wua           under 4 GiB: the file as it is
-    Breath of the Wild.wua/    bigger: a folder named like the file, holding chunks
+    Captain Toad.wua         a .wua file under 4 GiB: as it is
+    Breath of the Wild.wua/  a bigger one: a folder named like the file, holding chunks
         00  01  02  03
 ```
+
+Folders and `.wua` files go in the same place. A folder's update and DLC must belong to the same game (same last 8 digits
+of the title id), or the game is greyed out with the reason.
+
+### .wua files
 
 A WUA holds the base game and, if you added them in Cemu, its update and DLC; all are used automatically. FAT32 can't
 hold files of 4 GiB or more, so bigger ones are split into chunks. [`tools/split-wua.py`](tools/split-wua.py) (Python 3.6+) copies and splits
 them for you: `python split-wua.py "Breath of the Wild.wua" E:\`
 
 On Windows you can also drop `.wua` files on [`tools/split-wua-drop.bat`](tools/split-wua-drop.bat), which needs
-nothing installed. The result goes to `split_wua` next to it; copy what's in there to `wiiu/wua/` on the USB drive.
+nothing installed. The result goes to `split_wua` next to it; copy what's in there to `wiiu/games/` on the USB drive.
+
+Up to v0.9.1 these went in `usb:/wiiu/wua/`. That folder still works, but you can move everything in it to `wiiu/games/`.
 
 ## Usage
 

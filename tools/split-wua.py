@@ -4,11 +4,11 @@
     python3 split-wua.py "D:/Games/Game One.wua" "D:/Games/Game Two.wua" E:/
     python3 split-wua.py ~/games/*.wua /media/usb
 
-The destination is the USB drive (or any folder): files go to <destination>/wiiu/wua/, unless the destination
-already is a folder named "wua".
+The destination is the USB drive (or any folder): files go to <destination>/wiiu/games/, unless the destination
+already is a folder wiiu/games.
 
-A file of up to 4 GiB - 64 KiB is copied as it is: wiiu/wua/Game.wua (FAT32 can't hold 4 GiB or more).
-A bigger one becomes a folder wiiu/wua/Game.wua/ holding chunks 00, 01, 02, ... of 4 GiB - 64 KiB each (the last one
+A file of up to 4 GiB - 64 KiB is copied as it is: wiiu/games/Game.wua (FAT32 can't hold 4 GiB or more).
+A bigger one becomes a folder wiiu/games/Game.wua/ holding chunks 00, 01, 02, ... of 4 GiB - 64 KiB each (the last one
 smaller). The loader joins them back in name order.
 
 Python 3.6 or newer, no extra packages. Works on Windows, Linux and macOS.
@@ -79,7 +79,7 @@ def main():
     ap = argparse.ArgumentParser(description="Copy .wua files to a FAT32 USB drive for WiiU USB Loader, "
                                              "splitting the ones of 4 GiB or more into chunks.")
     ap.add_argument("wua", nargs="+", help=".wua file(s) to copy")
-    ap.add_argument("destination", help="the USB drive (files go to wiiu/wua/ on it) or a folder named wua")
+    ap.add_argument("destination", help="the USB drive (files go to wiiu/games/ on it), or its wiiu/games folder")
     ap.add_argument("--chunk-size", type=int, default=CHUNK_SIZE,
                     help="chunk size in bytes (default %d = 4 GiB - 64 KiB)" % CHUNK_SIZE)
     ap.add_argument("--dry-run", action="store_true", help="only show what would be written")
@@ -88,8 +88,8 @@ def main():
     if not 0 < args.chunk_size < FAT32_LIMIT:
         ap.error("--chunk-size must be 1 .. %d" % (FAT32_LIMIT - 1))
     dest = os.path.abspath(os.path.expanduser(args.destination))
-    if os.path.basename(os.path.normpath(dest)).lower() != "wua":
-        dest = os.path.join(dest, "wiiu", "wua")
+    if not os.path.normpath(dest).lower().replace(os.sep, "/").endswith("/wiiu/games"):
+        dest = os.path.join(dest, "wiiu", "games")
 
     # check everything before writing anything
     jobs, problems = [], []
