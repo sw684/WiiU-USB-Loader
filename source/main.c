@@ -288,8 +288,9 @@ static void pollInput(void) {
         if (v.hold & VPAD_BUTTON_A) vpadHeld |= BTN_A;
         VPADTouchData tp;
         VPADGetTPCalibratedPointEx(VPAD_CHAN_0, VPAD_TP_1280X720, &tp, &v.tpNormal);
-        if (!tp.touched) gTouching = 0;
-        else if (tp.validity == VPAD_VALID) { gTouching = 1; gTouchX = tp.x; gTouchY = tp.y; }
+        static int away; // one missed reading isn't a lifted finger
+        if (!tp.touched) { if (++away > 1) gTouching = 0; }
+        else if (tp.validity == VPAD_VALID) { away = 0; gTouching = 1; gTouchX = tp.x; gTouchY = tp.y; }
         if (v.hold & VPAD_BUTTON_B) vpadHeld |= BTN_B;
         if (v.hold & VPAD_BUTTON_PLUS) vpadHeld |= BTN_PLUS;
         if (v.hold & VPAD_BUTTON_Y) vpadHeld |= BTN_Y;
@@ -677,6 +678,14 @@ static Game *newGame(void) { // a zeroed entry at the end of the list, or NULL w
     return g;
 }
 
+// The ID GameTDB lists the game under: the end of its product code, then of its company code
+static void readId6(Game *g, const char *xml) {
+    char code[32], company[16];
+    if (xmlValue(xml, "product_code", code, sizeof code) && xmlValue(xml, "company_code", company, sizeof company) &&
+        strlen(code) >= 4 && strlen(company) >= 2)
+        snprintf(g->id6, sizeof g->id6, "%.4s%.2s", code + strlen(code) - 4, company + strlen(company) - 2);
+}
+
 static void scanWuas(void) {
     DIR *d = opendir(USB_WUA);
     if (!d) return;
@@ -702,6 +711,7 @@ static void scanWuas(void) {
             snprintf(path, sizeof path, "%s/meta/meta.xml", g->wuaBase);
             char *xml = wuaReadAll(gWua, path, 256 * 1024, NULL);
             if (xml && xmlValue(xml, "longname_en", v, sizeof v)) snprintf(g->name, sizeof g->name, "%s", v);
+            if (xml) readId6(g, xml);
             free(xml);
             snprintf(path, sizeof path, "%s/meta/iconTex.tga", g->wuaBase);
             size_t size        = 0;
@@ -740,10 +750,7 @@ static void scanFolders(void) {
                 snprintf(tid, sizeof tid, "%s", v);
                 if (!g->id[0]) snprintf(g->id, sizeof g->id, "%s", v);
             }
-            char code[32], company[16];
-            if (xmlValue(xml, "product_code", code, sizeof code) && xmlValue(xml, "company_code", company, sizeof company) &&
-                strlen(code) >= 4 && strlen(company) >= 2)
-                snprintf(g->id6, sizeof g->id6, "%.4s%.2s", code + strlen(code) - 4, company + strlen(company) - 2);
+            readId6(g, xml);
             free(xml);
         }
         if (!g->id[0]) snprintf(g->id, sizeof g->id, "game%d", gGameCount);
@@ -1247,18 +1254,138 @@ static int launchGame(const Game *g) {
 
 // ---------------------------------------------------------------- touch and settings
 
+enum { LIST_Y = 100, ROW_H = 112, ROWS = 5 }; // the list view's layout
+
+// The list scrolls by pixels. With the buttons it glides to keep the selection on the screen. A finger drags it freely
+// and it coasts to a stop; the selection stays on its game, even off the screen, so the highlight doesn't move about.
+static float gScroll, gScrollSpeed; // pixels, pixels per frame
+static int gScrollFree;             // last moved by touch: don't follow the selection
+
+static int rowAt(int y) { return (int) floorf((y - LIST_Y + gScroll) / ROW_H); }
+
+// Swipe to scroll, tap a game to select it, tap the selected game to start it
+static void listTouch(int *sel) {
+    static int was, startX, startY, dragged, caught;
+    static float from;
+    float last = gGameCount > ROWS ? (gGameCount - ROWS) * ROW_H : 0;
+    if (gTouching) {
+        if (!was) {
+            startX  = gTouchX;
+            startY  = gTouchY;
+            dragged = 0;
+            caught  = fabsf(gScrollSpeed) > 2; // this touch stops a moving list: not a tap
+            gScrollSpeed = 0;
+        }
+        if (!dragged && (abs(gTouchX - startX) > 20 || abs(gTouchY - startY) > 14)) {
+            dragged     = 1;
+            gScrollFree = 1;
+            from        = gScroll + gTouchY; // from here on, so the list doesn't jump
+        }
+        if (dragged) {
+            float want = from - gTouchY, before = gScroll;
+            if (want < 0) { want = 0; from = gTouchY; } // at an end: turning back moves it at once
+            if (want > last) { want = last; from = last + gTouchY; }
+            gScroll += (want - gScroll) * 0.6f; // evens out the touchscreen's jitter
+            gScrollSpeed = gScrollSpeed * 0.6f + (gScroll - before) * 0.4f;
+        }
+    } else {
+        if (was && !dragged && !caught && startY >= LIST_Y && startY < LIST_Y + ROWS * ROW_H) {
+            int i = rowAt(startY);
+            if (i == *sel) gPressed |= BTN_A;
+            else if (i >= 0 && i < gGameCount) *sel = i;
+            gScrollFree = 0; // brings a half-hidden row fully into view
+        }
+        if (gScrollFree) {
+            gScroll += gScrollSpeed;
+            gScrollSpeed *= 0.95f;
+            if (fabsf(gScrollSpeed) < 0.3f) gScrollSpeed = 0;
+            if (gScroll < 0) gScroll = gScrollSpeed = 0;
+            if (gScroll > last) { gScroll = last; gScrollSpeed = 0; }
+        }
+    }
+    was = gTouching;
+}
+
+// A button after scrolling by touch: if the selection is out of sight, take the nearest game on the screen instead of
+// acting on one that can't be seen. Returns 1 if it did (the press is used up).
+static int listCatchUp(int *sel) {
+    if (!gScrollFree) return 0;
+    gScrollFree  = 0;
+    gScrollSpeed = 0;
+    int first = (int) ceilf(gScroll / ROW_H - 0.5f), end = first + ROWS - 1; // rows at least half on the screen
+    if (*sel >= first && *sel <= end) return 0;
+    *sel = *sel < first ? first : end;
+    if (*sel >= gGameCount) *sel = gGameCount - 1;
+    return 1;
+}
+
+static void listFollow(int sel) {
+    if (gScrollFree) return;
+    float want = gScroll, y = sel * ROW_H;
+    if (want > y) want = y;
+    if (want < y - (ROWS - 1) * ROW_H) want = y - (ROWS - 1) * ROW_H;
+    gScroll += (want - gScroll) * 0.3f;
+    if (fabsf(want - gScroll) < 0.5f) gScroll = want;
+}
+
+// The covers move freely under a finger, then glide on and settle on a case. The selection is whichever is in the middle.
+static float gCover;    // the game in the middle: 2.5 is halfway from game 2 to game 3
+static int gCoverGlide; // moved by touch and not settled yet
+
+// Glides to the selection, after a button or a tap
+static void coverFollow(int sel) {
+    gCoverGlide = 0;
+    if (fabsf(sel - gCover) > 4) gCover = sel;
+    gCover += (sel - gCover) * 0.18f;
+    if (fabsf(sel - gCover) < 0.002f) gCover = sel;
+}
+
 // Swipe to scroll, tap a side case to move to it, tap the middle case to start it
 static void carouselTouch(int *sel) {
-    static int was, startX, startY, stepX, dragged;
+    enum { CASE_W = 240 }; // finger movement for one case
+    const float slow = 0.07f; // share of the remaining way covered in each frame of the glide
+    static int was, startX, startY, dragged, caught, mine;
+    static float from, speed, target;
+    if (gCoverGlide && *sel != mine) gCoverGlide = 0; // a button chose another game
     if (gTouching) {
-        if (!was) { startX = stepX = gTouchX; startY = gTouchY; dragged = 0; }
-        if (abs(gTouchX - startX) > 30 || abs(gTouchY - startY) > 30) dragged = 1;
-        while (gTouchX - stepX > 110) { stepX += 110; if (*sel > 0) (*sel)--; }
-        while (stepX - gTouchX > 110) { stepX -= 110; if (*sel < gGameCount - 1) (*sel)++; }
-    } else if (was && !dragged && startY > 90 && startY < 590) {
-        if (startX < 470) { if (*sel > 0) (*sel)--; }
-        else if (startX > 810) { if (*sel < gGameCount - 1) (*sel)++; }
-        else gPressed |= BTN_A;
+        if (!was) {
+            startX  = gTouchX;
+            startY  = gTouchY;
+            dragged = 0;
+            caught  = gCoverGlide && fabsf(target - gCover) > 0.1f; // this touch stops moving covers: not a tap
+            speed   = 0;
+        }
+        if (!dragged && (abs(gTouchX - startX) > 14 || abs(gTouchY - startY) > 20)) {
+            dragged = 1;
+            from    = gCover * CASE_W + gTouchX; // from here on, so the covers don't jump
+        }
+        if (dragged) {
+            float last = (gGameCount - 1) * CASE_W, want = from - gTouchX, before = gCover;
+            if (want < 0) { want = 0; from = gTouchX; } // at an end: turning back moves them at once
+            if (want > last) { want = last; from = last + gTouchX; }
+            gCover += (want / CASE_W - gCover) * 0.6f; // evens out the touchscreen's jitter
+            speed = speed * 0.6f + (gCover - before) * 0.4f;
+        }
+        if (dragged || caught) {
+            gCoverGlide = 1;
+            target      = gCover;
+            *sel = mine = (int) lroundf(gCover);
+        } else coverFollow(*sel);
+    } else {
+        if (was && (dragged || caught)) { // let go: glide as far as the speed carries, to the nearest case
+            target = roundf(gCover + speed / slow);
+            if (target < 0) target = 0;
+            if (target > gGameCount - 1) target = gGameCount - 1;
+        } else if (was && startY > 90 && startY < 590) {
+            if (startX < 470) { if (*sel > 0) (*sel)--; }
+            else if (startX > 810) { if (*sel < gGameCount - 1) (*sel)++; }
+            else gPressed |= BTN_A;
+        }
+        if (gCoverGlide) {
+            gCover += (target - gCover) * slow;
+            if (fabsf(target - gCover) < 0.004f) { gCover = target; gCoverGlide = 0; }
+            *sel = mine = (int) lroundf(gCover);
+        } else coverFollow(*sel);
     }
     was = gTouching;
 }
@@ -1283,9 +1410,20 @@ static void saveView(int carousel) {
 
 // ---------------------------------------------------------------- forwarders
 
-static int makeForwarder(const Game *g) {
-    if (g->problem[0]) return fail("This game folder is incomplete", "%s", g->problem);
+// A file from the base game's meta/ (a WUA must be open). The caller frees it. NULL if it isn't there.
+static char *readMetaFile(const void *game, const char *name, size_t *size) {
+    const Game *g = game;
+    char path[768];
+    if (g->isWua) {
+        snprintf(path, sizeof path, "%s/meta/%s", g->wuaBase, name);
+        return wuaReadAll(gWua, path, 4 * 1024 * 1024, size);
+    }
+    snprintf(path, sizeof path, USB_GAMES "/%s/meta/%s", g->folder, name);
+    return readFile(path, 4 * 1024 * 1024, size);
+}
 
+// Where a game's forwarder goes, and where earlier versions put it
+static void forwarderPaths(const Game *g, char *target, char *old, size_t size) {
     char name[101];
     size_t n = 0;
     const char *s = g->name;
@@ -1297,29 +1435,58 @@ static int makeForwarder(const Game *g) {
     // Don't cut a UTF-8 character in half
     if (*s) while (n > 0 && ((unsigned char) *s & 0xC0) == 0x80) { n--; s--; }
     name[n] = 0;
+    // Marked for WUAs, so one doesn't replace the forwarder of the same game's folder copy
+    snprintf(target, size, SD_ROOT "wiiu/apps/WiiUUSBLoader/%s - %s%s.wuhb", name, g->id, g->isWua ? " (WUA)" : "");
+    snprintf(old, size, SD_ROOT "wiiu/apps/%s - %s.wuhb", name, g->id);
+}
 
-    char target[512], metaDir[512], path[768], author[128] = "WiiU USB Loader";
-    snprintf(target, sizeof target, SD_ROOT "wiiu/apps/WiiUUSBLoader/%s - %s.wuhb", name, g->id);
-    char old[512]; // where earlier versions put forwarders: tidy that copy away
-    snprintf(old, sizeof old, SD_ROOT "wiiu/apps/%s - %s.wuhb", name, g->id);
-    snprintf(metaDir, sizeof metaDir, USB_GAMES "/%s/meta", g->folder);
-    snprintf(path, sizeof path, "%s/meta.xml", metaDir);
-    char *xml = readFile(path, 256 * 1024, NULL);
+static int hasForwarder(const Game *g) {
+    char target[512], old[512];
+    struct stat st;
+    forwarderPaths(g, target, old, sizeof target);
+    return !stat(target, &st) || (!g->isWua && !stat(old, &st));
+}
+
+static int removeForwarder(const Game *g) {
+    char target[512], old[512];
+    forwarderPaths(g, target, old, sizeof target);
+    remove(target);
+    if (!g->isWua) remove(old);
+    if (hasForwarder(g)) return fail("Couldn't remove the shortcut", "Check the SD card isn't locked.");
+    fail("Removed from the Wii U Menu", "%s itself and its saves were left alone.", g->name);
+    gNotice = 1;
+    return 0;
+}
+
+static int makeForwarder(const Game *g) {
+    if (g->problem[0]) return fail(g->isWua ? "This WUA can't be started" : "This game folder is incomplete", "%s", g->problem);
+
+    char target[512], old[512], err[128], author[128] = "WiiU USB Loader";
+    forwarderPaths(g, target, old, sizeof target);
+    if (g->isWua) {
+        gWuaDirectReads = 0; // only a few small files, as in the scan
+        int opened      = openArchive(g->folder, err, sizeof err);
+        gWuaDirectReads = 1;
+        if (opened != 0) return fail("Can't read the WUA", "%s: %s", g->folder, err);
+    }
+    char *xml = readMetaFile(g, "meta.xml", NULL);
     if (xml) {
         char v[128];
         if (xmlValue(xml, "publisher_en", v, sizeof v)) snprintf(author, sizeof author, "%s", v);
         free(xml);
     }
     mkdirs(SD_ROOT "wiiu/apps/WiiUUSBLoader");
-    if (forwarderCreate(target, g->folder, g->name, author, metaDir) != 0)
+    int made = forwarderCreate(target, g->folder, g->name, author, readMetaFile, g);
+    closeArchive();
+    if (made != 0)
         return fail("Couldn't write the forwarder", "Check the SD card isn't full or locked.");
-    remove(old);
+    if (!g->isWua) remove(old);
     fail("Added to the Wii U Menu", "Close the loader to see %s.", g->name);
     gNotice = 1;
     return 0;
 }
 
-// The folder name a forwarder asked for, or empty
+// The game folder or WUA name a forwarder asked for, or empty
 static char gWanted[256];
 
 static void readLaunchArg(SYSDeserializeArg *arg, void *args) {
@@ -1397,14 +1564,15 @@ int main(int argc, char **argv) {
     }
     int fatalError = screen == SCREEN_ERROR; // startup errors can't be dismissed back to an empty list
 
-    int sel = 0, top = 0;
-    const int rowH = 112, listY = 100, rows = 5;
+    int sel = 0;
+    const int rowH = ROW_H, listY = LIST_Y, rows = ROWS;
     int carousel = loadView();
     carouselInit(gGameCount);
     Uint32 loadStart = SDL_GetTicks();
     int coversReady = 0;
+    int shortcut = 0, shortcutSel = -1; // whether game number shortcutSel is on the Wii U Menu
     carouselSetFont(gFontBig);
-    for (int i = 0; i < gGameCount; i++) carouselSetGame(i, gGames[i].id6, gGames[i].icon);
+    for (int i = 0; i < gGameCount; i++) carouselSetGame(i, gGames[i].id6, gGames[i].icon, gGames[i].isWua);
     // Started from a forwarder: go straight to its game
     readWantedGame();
     if (screen == SCREEN_LIST && gWanted[0]) {
@@ -1432,7 +1600,8 @@ int main(int argc, char **argv) {
         if (screen == SCREEN_LIST && carouselPlaying()) { // the case is opening: no other input until it's done
             if (gPressed & BTN_B) carouselSkip();
             drawFrame(NULL);
-            carouselDraw(gRen, sel);
+            coverFollow(sel);
+            carouselDraw(gRen, sel, gCover);
             drawText(gFont, WHITE, SCREEN_W / 2, 610, 1, 1180, "%s", gGames[sel].name);
             SDL_RenderPresent(gRen);
             if (carouselDone()) {
@@ -1455,20 +1624,25 @@ int main(int argc, char **argv) {
         }
         if (screen == SCREEN_LIST) {
             if (gGameCount) {
+                const uint32_t uses = BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT | BTN_A | BTN_Y;
+                if (!carousel && (gPressed & uses) && listCatchUp(&sel)) gPressed &= ~uses;
                 if (!carousel && (gPressed & BTN_UP)) sel = (sel + gGameCount - 1) % gGameCount;
                 if (!carousel && (gPressed & BTN_DOWN)) sel = (sel + 1) % gGameCount;
                 int step = carousel ? 1 : rows;
                 if (gPressed & BTN_LEFT) sel = sel - step < 0 ? 0 : sel - step;
                 if (gPressed & BTN_RIGHT) sel = sel + step >= gGameCount ? gGameCount - 1 : sel + step;
             }
-            if (sel < top) top = sel;
-            if (sel >= top + rows) top = sel - rows + 1;
 
             if (gPressed & BTN_MINUS) {
                 carousel = !carousel;
                 saveView(carousel);
+                gScrollFree = 0;
             }
-            if (carousel && gGameCount) carouselTouch(&sel);
+            if (gGameCount) {
+                if (carousel) carouselTouch(&sel);
+                else listTouch(&sel);
+                listFollow(sel);
+            }
             if ((gPressed & BTN_A) && gGameCount) {
                 if (carousel && !gGames[sel].problem[0]) { carouselPlay(sel); continue; }
                 carouselStop();
@@ -1477,24 +1651,34 @@ int main(int argc, char **argv) {
                 continue;
             }
 
+            // Y adds the selected game's shortcut, or removes the one it has. Looked up when the selection changes.
+            // Not while covers glide past: it reads the SD card, which would make them stutter.
+            if (gGameCount && shortcutSel != sel && (!carousel || !gCoverGlide || (gPressed & BTN_Y))) {
+                shortcut    = hasForwarder(&gGames[sel]);
+                shortcutSel = sel;
+            }
             if ((gPressed & BTN_Y) && gGameCount) {
-                makeForwarder(&gGames[sel]);
+                if (shortcut) removeForwarder(&gGames[sel]);
+                else makeForwarder(&gGames[sel]);
+                shortcutSel = -1;
                 screen = SCREEN_ERROR; // shows either the error or the success notice
                 continue;
             }
 
             if (carousel && gGameCount) {
-                drawFrame("{LR} Choose    {A} Start    {Y} Add to Wii U Menu    {-} List view    {HOME} Exit");
-                carouselDraw(gRen, sel);
+                drawFrame(shortcut ? "{LR} Choose    {A} Start    {Y} Remove shortcut    {-} List view    {HOME} Exit"
+                                   : "{LR} Choose    {A} Start    {Y} Add to Wii U Menu    {-} List view    {HOME} Exit");
+                carouselDraw(gRen, sel, gCover);
                 const Game *g = &gGames[sel];
                 drawText(gFont, g->problem[0] ? DIM : WHITE, SCREEN_W / 2, 610, 1, 1180, "%s", g->name);
-                if (!g->problem[0]) drawText(gFontSmall, DIM, SCREEN_W / 2, 650, 1, 1180, "ID: %s", g->id6);
+                if (!g->problem[0]) drawText(gFontSmall, DIM, SCREEN_W / 2, 650, 1, 1180, "%s  -  ID: %s", g->isWua ? "WUA" : "Folder", g->id6);
                 if (g->problem[0]) drawText(gFontSmall, RED, SCREEN_W / 2, 650, 1, 1180, "%s", g->problem);
                 SDL_RenderPresent(gRen);
                 continue;
             }
 
-            drawFrame("{DPAD} Choose    {A} Start    {Y} Add to Wii U Menu    {-} Cover view    {HOME} Exit");
+            drawFrame(shortcut ? "{DPAD} Choose    {A} Start    {Y} Remove shortcut    {-} Cover view    {HOME} Exit"
+                               : "{DPAD} Choose    {A} Start    {Y} Add to Wii U Menu    {-} Cover view    {HOME} Exit");
             if (gPluginLoaded == 0) drawText(gFontSmall, RED, SCREEN_W - 40, SCREEN_H - 44, 2, 0, "WiiU USB Loader plugin not installed");
             else if (gPluginLoaded == 1) drawText(gFontSmall, GREEN, SCREEN_W - 40, SCREEN_H - 44, 2, 0, "Plugin installed");
             if (!gGameCount) {
@@ -1502,9 +1686,11 @@ int main(int argc, char **argv) {
                 drawText(gFontSmall, GREY, SCREEN_W / 2, 320, 1, 0, "Put each game in usb:/wiiu/games/<Name [ID]>/");
                 drawText(gFontSmall, GREY, SCREEN_W / 2, 356, 1, 0, "(code, content and meta), or as a .wua in usb:/wiiu/wua/.");
             }
-            for (int i = top; i < gGameCount && i < top + rows; i++) {
+            SDL_Rect area = {0, LIST_Y - 8, SCREEN_W, ROWS * ROW_H + 8}; // rows slide under the bars at the top and bottom
+            SDL_RenderSetClipRect(gRen, &area);
+            for (int i = (int) (gScroll / ROW_H); i < gGameCount && i * ROW_H < gScroll + ROWS * ROW_H; i++) {
                 const Game *g = &gGames[i];
-                int y         = listY + (i - top) * rowH;
+                int y         = listY + i * rowH - (int) lroundf(gScroll);
                 if (i == sel) fillRect(30, y, SCREEN_W - 60, rowH - 8, 45, 70, 115);
                 if (g->icon) {
                     SDL_Rect r = {44, y + 4, 96, 96};
@@ -1517,7 +1703,14 @@ int main(int argc, char **argv) {
                 else drawText(gFontSmall, GREY, 164, y + 60, 0, 0, "%s%s%s%s%s", g->isWua ? "WUA  -  " : "", g->id, g->hasUpdate ? "  -  update v" : "",
                               g->hasUpdate ? g->updVer : "", g->hasDlc ? "  -  DLC" : "");
             }
-            if (gGameCount > rows) drawText(gFontSmall, GREY, SCREEN_W - 40, 100, 2, 0, "%d / %d", sel + 1, gGameCount);
+            SDL_RenderSetClipRect(gRen, NULL);
+            if (gGameCount > rows) {
+                drawText(gFontSmall, GREY, SCREEN_W - 40, 100, 2, 0, "%d / %d", sel + 1, gGameCount);
+                int track = ROWS * ROW_H - 8, bar = track * ROWS / gGameCount; // where in the list this is
+                if (bar < 30) bar = 30;
+                fillRect(SCREEN_W - 18, LIST_Y, 6, track, 30, 38, 52);
+                fillRect(SCREEN_W - 18, LIST_Y + (int) ((track - bar) * gScroll / ((gGameCount - ROWS) * ROW_H)), 6, bar, 95, 110, 135);
+            }
         } else if (screen == SCREEN_ERROR) {
             if (!fatalError && (gPressed & (BTN_B | BTN_A))) { screen = SCREEN_LIST; continue; }
             drawFrame(fatalError ? "{HOME} Exit" : "{B} Back    {HOME} Exit");

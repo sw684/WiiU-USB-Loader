@@ -81,6 +81,22 @@ every launch: don't unplug the drive while it does that. If either isn't possibl
 Mocha fork), the code is copied to the SD card instead. Saves go to
 `sd:/wiiu/usbloader/saves/<title id>/`, kept apart from installed copies of the same game.
 
+### Wii U Menu shortcuts
+
+Press **Y** on a game to put it on the Wii U Menu, and **Y** again to remove it. Shortcuts are files in
+`sd:/wiiu/apps/WiiUUSBLoader/`: if the game is no longer on the drive, delete its file there.
+
+### Cover art
+
+Press **-** to switch between the list and the cover view. Box and disc art is downloaded from
+[GameTDB](https://www.gametdb.com/) and kept in `sd:/wiiu/usbloader/covers/`.
+
+Without internet on the console, download the *Covers* (`coverM`) and *Original Discs* (`discM`) zips for your region from
+[GameTDB's Wii U downloads](https://www.gametdb.com/WiiU/Downloads) and unzip them to the root of the SD card
+(`wiiu/coverM/US/`, `wiiu/discM/US/`...). They're used before anything is downloaded, and only have front covers.
+For a full cover, save it as `<game ID>.jpg` in `sd:/wiiu/usbloader/covers/` (the ID is shown under the game in the cover
+view), and delete `<game ID>.bmp` there if it exists.
+
 ## Building
 
 You need [devkitPro](https://devkitpro.org/wiki/Getting_Started) and two libraries built from source.
@@ -92,7 +108,7 @@ You need [devkitPro](https://devkitpro.org/wiki/Getting_Started) and two librari
      where it says `pacman` below, then open a new shell.
 2. **Install the packages:**
    ```
-   pacman -S --needed git wiiu-dev wiiu-sdl2 wiiu-sdl2_ttf
+   pacman -S --needed git wiiu-dev wiiu-sdl2 wiiu-sdl2_ttf wiiu-sdl2_image wiiu-curl
    ```
 3. **Build and install libmocha** (not in pacman):
    ```
@@ -115,6 +131,9 @@ With Docker instead: `docker build . -t wiiuusbloader-builder`, then
 - [Aroma](https://github.com/wiiu-env) (MochaPayload, ContentRedirectionModule, libmocha): Maschell and contributors
 - Loadiine: dimok and contributors
 - libfat: Michael "Chishm" Chisholm and contributors
+- Cover view and Wii U Menu shortcuts: [Ploggy](https://github.com/Ploggy). The shortcut code is adapted from
+  [Maelle](https://github.com/michyprima/Maelle) by michyprima (GPLv3)
+- Box and disc art: [GameTDB](https://www.gametdb.com/)
 
 ## License
 

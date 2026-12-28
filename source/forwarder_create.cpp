@@ -4,6 +4,7 @@
 #include "forwarder_rpx.h"
 #include <coreinit/dynload.h>
 #include <cstdio>
+#include <cstdlib>
 
 // The loader's own path from the SD card root
 static std::string appPath() {
@@ -22,22 +23,15 @@ static std::string appPath() {
     return (name.empty() || name.rfind("temp", 0) == 0) ? "wiiu/apps/WiiUUSBLoader.wuhb" : result;
 }
 
-static void addFile(std::vector<Wuhb::File> &files, const std::string &dir, const char *name) {
-    FILE *f = fopen((dir + "/" + name).c_str(), "rb");
-    if (!f) return;
-    std::vector<uint8_t> data;
-    uint8_t buf[4096];
-    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + n);
-    bool ok = !ferror(f);
-    fclose(f);
-    if (ok) files.push_back({ name, data });
-}
-
 int forwarderCreate(const char *target, const char *folder, const char *name, const char *author,
-                    const char *metaDir) {
+                    ForwarderReadFn read, const void *game) {
     std::vector<Wuhb::File> meta = { { "meta.ini", Wuhb::metaIni(name, author) } };
-    for (const char *image : { "iconTex.tga", "bootTvTex.tga", "bootDrcTex.tga" })
-        addFile(meta, metaDir, image);
+    for (const char *image : { "iconTex.tga", "bootTvTex.tga", "bootDrcTex.tga" }) {
+        size_t size = 0;
+        char *data  = read(game, image, &size);
+        if (data) meta.push_back({ image, std::vector<uint8_t>(data, data + size) });
+        free(data);
+    }
     std::string paths = appPath() + "\n" + folder + "\n";
     std::vector<uint8_t> bundle = Wuhb::build({
         { "code", { { "root.rpx", std::vector<uint8_t>(forwarder_rpx, forwarder_rpx_end) } } },

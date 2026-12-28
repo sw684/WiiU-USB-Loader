@@ -32,6 +32,10 @@ All three are needed, and a change often spans more than one. Keep the version t
 ## Code layout
 
 - `source/main.c`: UI (SDL2), game scan, code map and cache, cos.xml parsing, Mocha IPC, launch.
+- `source/carousel.*`: the cover view. Four threads fetch GameTDB art (it limits the speed of each connection, not the
+  total), decode one image at a time (memory) and keep it in `sd:/wiiu/usbloader/covers/`. `main.c` has the touch code.
+- `source/forwarder_create.*`, `source/wuhb.*`, `forwarder/`: Wii U Menu shortcuts, small `.wuhb` files that start the app
+  with `usbgame:<folder or WUA name>`.
 - `source/usb_disc.*`, `usb_partition.*`: libfat disc interface over libmocha's raw USB access, and MBR partition lookup. The plugin has identical copies: change both.
 - `wua/`: the WUA reader. `wua.c` (format, zstd, block cache; no allocation after open), `wua_source.c` (chunks as one
   file), `fat_direct.c` (jumps read straight from the sectors: libfat's seek walks the cluster chain, ~40 ms each),
@@ -42,7 +46,7 @@ All three are needed, and a change often spans more than one. Keep the version t
 ## Build
 
 ```
-make            # devkitPro with wiiu-dev, wiiu-sdl2, wiiu-sdl2_ttf and libmocha installed
+make            # devkitPro with wiiu-dev, wiiu-sdl2, wiiu-sdl2_ttf, wiiu-sdl2_image, wiiu-curl and libmocha installed
 ```
 On Windows run it from devkitPro's MSYS2 shell. `make` also builds `libfat/`. Docker: see README.
 libmocha is built from source: github.com/wiiu-env/libmocha (`make && make install`).
@@ -79,6 +83,8 @@ There is no emulator path; test on real hardware running Aroma.
 - Folder names up to 254 characters work (libfat's limit). Name buffers are 256 and path buffers 512.
 - The app writes to the USB drive only in `usb:/wiiu/usbloader/cache/` (and libfat updates FSInfo when it unmounts).
   Finding the first free cluster took 30 seconds on a 4 TB drive whose FSInfo hint was no good; see `libfat/README.md`.
+- Read and write whole files on the SD card with one `open`/`read`/`write`; many small calls (`SDL_SaveBMP`, row by row) are
+  very slow. Don't touch the SD card in frames that animate.
 - MK8 logs `Could not load acquired RPL "mvplayer-gui"` on every start. The game doesn't have that file; it's harmless.
 - Saves go to the SD card, not the USB drive, so they stay separate from installed copies of the same game.
 - Games need their own cos.xml memory values; with the homebrew defaults DK Tropical Freeze and MK8 ran out of memory.
