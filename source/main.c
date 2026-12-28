@@ -46,7 +46,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
-#define APP_VERSION "v0.9.2" // keep in step with the plugin and the release tag
+#define APP_VERSION "v0.10.0" // keep in step with the plugin and the release tag
 #define USB_GAMES "usb:/wiiu/games"
 #define USB_WUA   "usb:/wiiu/wua" // where archives went up to v0.9.1: still read
 #define SD_ROOT   "fs:/vol/external01/"
