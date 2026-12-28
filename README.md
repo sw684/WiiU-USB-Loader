@@ -39,6 +39,8 @@ You need all three parts:
    `00_mocha.rpx`.
 3. Power the console fully off and on.
 
+When updating, update the app and the plugin together.
+
 The Aroma Updater restores stock Mocha: copy the fork's `00_mocha.rpx` back afterwards. The app warns you if Mocha or
 the plugin is missing or the wrong version.
 
@@ -69,7 +71,8 @@ them for you: `python split-wua.py "Breath of the Wild.wua" E:\`
 On Windows you can also drop `.wua` files on [`tools/split-wua-drop.bat`](tools/split-wua-drop.bat), which needs
 nothing installed. The result goes to `split_wua` next to it; copy what's in there to `wiiu/games/` on the USB drive.
 
-Up to v0.9.1 these went in `usb:/wiiu/wua/`. That folder still works, but you can move everything in it to `wiiu/games/`.
+Up to v0.9.1 these went in `usb:/wiiu/wua/`. That folder is still read, but you can move everything in it to
+`wiiu/games/`. Don't end a normal game folder's name in `.wua`: the app would take it for a split one.
 
 ## Usage
 
@@ -86,7 +89,7 @@ Press **Y** on a game to put it on the Wii U Menu, and **Y** again to remove it.
 
 ### Cover art
 
-Press **-** to switch between the list and the cover view. Box and disc art is downloaded once from
+Press **-** to switch between the list and the cover view. Hold left or right to scroll through the covers quickly. Box and disc art is downloaded once from
 [GameTDB](https://www.gametdb.com/) and kept on the SD card, so it also works offline afterwards. You can add your own in
 the same two folders:
 
