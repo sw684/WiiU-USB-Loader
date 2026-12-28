@@ -53,7 +53,7 @@ CXXFLAGS	:= $(CFLAGS)
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-g $(ARCH) $(RPXSPECS) -Wl,-Map,$(notdir $*.map)
 
-LIBS	:= -lfat -lmocha $(shell $(DEVKITPRO)/portlibs/wiiu/bin/powerpc-eabi-pkg-config --libs SDL2_image libcurl) -lSDL2_ttf -lharfbuzz -lfreetype -lbz2 -lpng -lz -lbrotlidec -lbrotlicommon -lSDL2 -lstdc++ -lm -lwut
+LIBS	:= -lfat -lmocha $(shell $(DEVKITPRO)/portlibs/wiiu/bin/powerpc-eabi-pkg-config --libs SDL2_image libcurl) -ljpeg -lSDL2_ttf -lharfbuzz -lfreetype -lbz2 -lpng -lz -lbrotlidec -lbrotlicommon -lSDL2 -lstdc++ -lm -lwut
 
 #-------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level

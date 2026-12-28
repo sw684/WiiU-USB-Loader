@@ -89,26 +89,26 @@ Press **Y** on a game to put it on the Wii U Menu, and **Y** again to remove it.
 ### Cover art
 
 Press **-** to switch between the list and the cover view. Box and disc art is downloaded once from
-[GameTDB](https://www.gametdb.com/) and kept on the SD card, so it also works offline afterwards.
-
-**Adding your own:** put the images in `sd:/wiiu/usbloader/covers/`, named with the game's ID. The ID is shown under the
-game in the cover view (`AKBE01` in these examples).
+[GameTDB](https://www.gametdb.com/) and kept on the SD card, so it also works offline afterwards. You can add your own in
+the same two folders:
 
 ```
-sd:/wiiu/usbloader/covers/
-    AKBE01.jpg         cover: the full wrap (back, spine and front in one wide image) or only the front
-    AKBE01-disc.png    disc
-    AKBE01.bmp         made by the app from the cover, and used from then on
+sd:/wiiu/usbloader/art/
+    covers/AKBE01.jpg    the full wrap (back, spine and front in one wide image) or only the front
+    discs/AKBE01.png     the disc
 ```
 
-- To replace a cover the app already has, delete the game's `.bmp`, `-hq.jpg` and `-f2.jpg` files, then add your `.jpg`.
-- `.none` files mark art that GameTDB doesn't have. Delete one to make the app search again.
-- A game's folder and `.wua` copies share the same art. The app never deletes art of games you remove.
+- Name each image with the game's ID, which is shown under the game in the cover view. `.jpg` and `.png` both work.
+- To replace an image, delete the old one and add yours. The app never overwrites or deletes art that's there, including
+  art of games you remove.
+- `.none` files mark art that GameTDB doesn't have. Your own image is used anyway; delete the file to search again.
+- A game's folder and `.wua` copies share the same art.
 
 **Without internet on the console:** download the *Covers* (`coverM`) and *Original Discs* (`discM`) zips for your region
-from [GameTDB's Wii U downloads](https://www.gametdb.com/WiiU/Downloads) and unzip them to the root of the SD card, with
-nothing to rename (`sd:/wiiu/coverM/US/AKBE01.jpg`, `sd:/wiiu/discM/US/AKBE01.png`). They only have front covers, and are
-used instead of downloading, even with internet.
+from [GameTDB's Wii U downloads](https://www.gametdb.com/WiiU/Downloads). Open them and copy the images themselves, not
+their folders, into `covers/` and `discs/`; there's nothing to rename. The zips only have front covers.
+
+If you used v0.9.0, you can delete its old `sd:/wiiu/usbloader/covers/` folder.
 
 ## Building
 

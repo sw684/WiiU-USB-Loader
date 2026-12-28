@@ -33,7 +33,8 @@ All three are needed, and a change often spans more than one. Keep the version t
 
 - `source/main.c`: UI (SDL2), game scan, code map and cache, cos.xml parsing, Mocha IPC, launch.
 - `source/carousel.*`: the cover view. Four threads fetch GameTDB art (it limits the speed of each connection, not the
-  total), decode one image at a time (memory) and keep it in `sd:/wiiu/usbloader/covers/`. `main.c` has the touch code.
+  total) into `sd:/wiiu/usbloader/art/covers/` and `discs/`. JPGs are kept as they are and decoded at reduced size by
+  libjpeg each time (`decodeJpg`). `main.c` has the touch code.
 - `source/forwarder_create.*`, `source/wuhb.*`, `forwarder/`: Wii U Menu shortcuts, small `.wuhb` files that start the app
   with `usbgame:<folder or WUA name>`.
 - `source/usb_disc.*`, `usb_partition.*`: libfat disc interface over libmocha's raw USB access, and MBR partition lookup. The plugin has identical copies: change both.
