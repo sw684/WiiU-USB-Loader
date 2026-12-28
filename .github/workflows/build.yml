@@ -45,7 +45,7 @@ jobs:
           name: WiiU USB Loader ${{ github.ref_name }}
           generate_release_notes: true
           body: |
-            **Install:** unzip to the root of the SD card (puts `WiiUUSBLoader.wuhb` in `sd:/wiiu/apps/`). Also needs the plugin and the Mocha fork.
+            **Install:** unzip to the root of the SD card (puts `WiiUUSBLoader.wuhb` in `sd:/wiiu/apps/`). Also needs the plugin.
             See the [WiiU USB Loader README](https://github.com/sw684/WiiU-USB-Loader#installation) for the full setup.
           files: |
             ${{ env.ZIP }}

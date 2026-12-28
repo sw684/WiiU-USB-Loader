@@ -1,5 +1,6 @@
 build/
 *.elf
+ios/*.bin
 *.rpx
 *.wuhb
 *.zip

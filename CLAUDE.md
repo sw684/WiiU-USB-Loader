@@ -2,15 +2,17 @@
 
 Notes for Claude Code (and humans) working on this repo. The README covers users and building; this file covers how the project works and what has already been learned the hard way.
 
-## The project is three repos
+## The project is two repos
 
 | Part | Repo | Output | Installed at |
 |---|---|---|---|
 | App (this repo) | sw684/WiiU-USB-Loader | `WiiUUSBLoader.wuhb` | `sd:/wiiu/apps/` |
 | Plugin | sw684/WiiU-USB-Loader-Plugin | `WiiUUSBLoader.wps` | `sd:/wiiu/environments/aroma/plugins/` |
-| Mocha fork | sw684/MochaPayload | `00_mocha.rpx` | `sd:/wiiu/environments/aroma/modules/setup/` |
 
-All three are needed, and a change often spans more than one. Keep the version the same in all three: `APP_VERSION` in `source/main.c`, `WUPS_PLUGIN_VERSION` in the plugin's `src/main.cpp`, and the release tags.
+Both are needed, and a change often spans both. Keep the version the same in both: `APP_VERSION` in `source/main.c`, `WUPS_PLUGIN_VERSION` in the plugin's `src/main.cpp`, and the release tags.
+
+Up to v0.9.2 there was a third part, a fork of Mocha (sw684/MochaPayload). The app now adds that code to stock Mocha at run
+time (see "Code in IOSU"). It still works with the fork installed: then it uses the fork's code and adds nothing.
 
 ## How a launch works
 
@@ -18,16 +20,32 @@ All three are needed, and a change often spans more than one. Keep the version t
    It also lists `.wua` archives (Cemu's ZArchive) in the same folder: a file, or a folder `Game.wua/` of chunks
    `00`, `01`, ... (`archivePath`; `usb:/wiiu/wua/`, used up to v0.9.1, is still read by the app and the plugin). The archive's root has one folder per title, `<title id>_v<version>` (base, update, DLC).
 2. On launch it empties `wiiu/usbloader/cache/` on the SD card and the USB drive, then lists `code/` with `update/code/` merged over it (same file name: the update wins). Where the code is read from:
-   - Folder game: straight from its files on the USB drive. `sendCodeMap` sends the Mocha fork the sectors of every `.rpx` and `.rpl` (IPC command `0xE1`). The fork reads parts of each file through that map and returns checksums, which must match what libfat reads.
+   - Folder game: straight from its files on the USB drive. `sendCodeMap` sends the IOSU part (`ios/patch.c`) the sectors of every `.rpx` and `.rpl` (IPC command `0xE1`). It reads parts of each file through that map and returns checksums, which must match what libfat reads.
    - WUA: `unpackToUsb` unpacks the `.rpx` and `.rpl` files to `usb:/wiiu/usbloader/cache/`, then does the same with those.
-   - Fallback for both (older fork, no free space, any error): copied to `sd:/wiiu/usbloader/cache/`.
+   - Fallback for both (no free space, any error): copied to `sd:/wiiu/usbloader/cache/`.
 
    The files must stay while the game runs: games load some `.rpl` files after the start.
-3. It reads the game's `cos.xml` memory values and sends them, with the cache path on the SD card (or `@usb`: use the map) and `.rpx` name, to the Mocha fork (IPC command `0xE0`, payload starts with magic `COS1`).
+3. It reads the game's `cos.xml` memory values and sends them, with the cache path on the SD card (or `@usb`: use the map) and `.rpx` name, to the IOSU part (put there first by `iosPatchInstall`; IPC command `0xE0`, payload starts with magic `COS1`).
 4. It writes `sd:/wiiu/usbloader/pending.txt` (line 1: game folder or archive name, line 2: title id, line 3: options;
    see `launchGame`: `wua=<base title folder>` marks a WUA) and launches Daily Log.
-5. The Mocha fork serves the game's `.rpx` and `.rpl` files from there instead of Daily Log's code, and gives the process the game's memory layout and SDK version.
+5. The IOSU part serves the game's `.rpx` and `.rpl` files from there instead of Daily Log's code, and gives the process the game's memory layout and SDK version.
 6. The plugin sees `pending.txt` at app start, deletes it, mounts the USB drive and redirects `/vol/content` (update on top), DLC and `/vol/save` (to `sd:/wiiu/usbloader/saves/<id>`) through Aroma's ContentRedirectionModule.
+
+## Code in IOSU
+
+`ios/patch.c` runs inside IOSU's MCP process. `source/ios_patch.c` puts it there on the first launch after a power-on.
+
+- Mocha's hooks jump through a word in memory. The app points three of them (LoadFile, ioctl 100, ReadCOSXml) at our code,
+  which passes on what isn't for us. The fourth hook (the end of PrepareTitle, for the SDK version) is a call that stock
+  Mocha doesn't patch; it goes through a stub in the last 16 bytes of Mocha's area.
+- **Code only runs from memory mapped for it.** The console has no-execute protection outside the ARM's MMU, so code in heap
+  memory (0xCAFF) freezes it. Ours goes in the unused end of Mocha's area, just below the environment path (0x0511FF00).
+  That limits it to about 7.6 KB with Mocha v0.2.5; a static assert checks it.
+- That memory usually holds leftovers, so its content doesn't show whether it's free. `areaIsFree` uses the size of Mocha's
+  code: known for v0.2.5, else read from `00_mocha.rpx` and compared with memory.
+- An IOSU reload keeps Mocha's area (with our code) but loses the heap, .bss and the fourth hook: see `BOOT_MARK`.
+- Everything is checked before the first write. The log shows each step, so a freeze can be placed.
+- After changing `ios/patch.c`: raise `IOSPATCH_VERSION`, run `make -C ios` (devkitARM), and turn the console off and on.
 
 ## Code layout
 
@@ -69,9 +87,9 @@ There is no emulator path; test on real hardware running Aroma.
   `WIILOAD=tcp:<console-ip> wiiload WiiUUSBLoader.wuhb`
 - **Copy files:** ftpiiu on port 21, SD card at `/fs/vol/external01/`. It is busy or times out while a game or app is running: copy from the Wii U Menu.
 - **Logs:** start both listeners (see PC tools) before testing. App lines start with `[usbloadiine]`, plugin lines with `[usbloadiine plugin]`; the plugin's lines go to both logs.
-- **Plugin or Mocha changes** need a full power off and on; the app can just be re-sent.
-- **Aroma Updater** restores stock Mocha: copy the fork's `00_mocha.rpx` back afterwards.
-- Ask the person testing before replacing `00_mocha.rpx` on their SD card, and have them keep a copy of the stock one.
+- **Plugin or `ios/patch.c` changes** need a full power off and on; the app can just be re-sent.
+- Test with stock Mocha: with the fork installed, `ios/patch.c` isn't used.
+- Ask the person testing before replacing `00_mocha.rpx` on their SD card, and keep a copy of the old one.
 
 ## Things already learned
 

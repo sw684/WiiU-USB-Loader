@@ -12,17 +12,16 @@ Run Wii U games, with their updates and DLC, from a **FAT32 USB drive** on [Arom
 Games are plain folders on the drive (Loadiine style) or `.wua` files (Cemu's compressed archive format), which are
 read directly without unpacking them. Saves go to the SD card.
 
-You need all three parts:
+You need both parts:
 
 | Part | Repo | SD card path |
 |---|---|---|
 | **App**: lists and starts games | this repo | `wiiu/apps/WiiUUSBLoader.wuhb` |
 | **Plugin**: gives the game its files from USB | [WiiU-USB-Loader-Plugin](https://github.com/sw684/WiiU-USB-Loader-Plugin) | `wiiu/environments/aroma/plugins/WiiUUSBLoader.wps` |
-| **Mocha fork**: loads the game's code | [MochaPayload](https://github.com/sw684/MochaPayload) | `wiiu/environments/aroma/modules/setup/00_mocha.rpx` |
 
 ## Requirements
 
-- A Wii U on **Aroma** (firmware 5.5.x) with an SD card.
+- A Wii U on an up-to-date **Aroma** (firmware 5.5.x, Mocha v0.2.5 or later) with an SD card.
 - A USB drive formatted **FAT32** with an **MBR** partition table (not GPT or exFAT). Drives over 32 GB need a tool
   such as *guiformat* to format as FAT32. Up to 2 TB with 512-byte sectors, 16 TB with 4K sectors (detected
   automatically).
@@ -31,18 +30,18 @@ You need all three parts:
 
 ## Installation
 
-1. Download the latest release zip from each repo:
-   [app](https://github.com/sw684/WiiU-USB-Loader/releases),
-   [plugin](https://github.com/sw684/WiiU-USB-Loader-Plugin/releases),
-   [Mocha fork](https://github.com/sw684/MochaPayload/releases).
-2. Unzip all three to the root of the SD card, merging into `wiiu/`. The Mocha fork replaces Aroma's stock
-   `00_mocha.rpx`.
+1. Download the latest release zip of the [app](https://github.com/sw684/WiiU-USB-Loader/releases) and the
+   [plugin](https://github.com/sw684/WiiU-USB-Loader-Plugin/releases).
+2. Unzip both to the root of the SD card, merging into `wiiu/`.
 3. Power the console fully off and on.
 
 When updating, update the app and the plugin together.
 
-The Aroma Updater restores stock Mocha: copy the fork's `00_mocha.rpx` back afterwards. The app warns you if Mocha or
-the plugin is missing or the wrong version.
+Up to v0.9.2 the loader also needed a modified Mocha (`00_mocha.rpx`). It doesn't any more: run the Aroma Updater to get
+the normal one back. The app still works if you leave the modified one in place.
+
+The app adds the code it needs to the console's memory when you start a game. Nothing is installed for that, and it's
+gone when the console is turned off. If it doesn't recognize your version of Mocha, it says so and changes nothing.
 
 ## Games on the USB drive
 
@@ -78,8 +77,7 @@ Up to v0.9.1 these went in `usb:/wiiu/wua/`. That folder is still read, but you 
 
 Open *WiiU USB Loader*, pick a game, press **A**. The game's code is read straight from the USB drive.
 A `.wua` game's code is first unpacked to a temporary folder there, `usb:/wiiu/usbloader/cache/`, which is emptied on
-every launch: don't unplug the drive while it does that. If either isn't possible (no free space on the drive, or an older
-Mocha fork), the code is copied to the SD card instead. Saves go to
+every launch: don't unplug the drive while it does that. If either isn't possible (no free space on the drive, for example), the code is copied to the SD card instead. Saves go to
 `sd:/wiiu/usbloader/saves/<title id>/`, kept apart from installed copies of the same game.
 
 ### Wii U Menu shortcuts

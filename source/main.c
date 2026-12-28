@@ -4,12 +4,13 @@
 // allows). Shows their name and icon from meta/, and launches the chosen one:
 //   1. empty sd:/wiiu/usbloader/cache, then copy its code/ folder to cache/<ID>/code; with an update/ folder,
 //      update/code is merged over it into cache/<ID>/code-v<update version> (from a WUA: the same, extracted)
-//   2. tell the Mocha fork (IPC 0xE0) to serve that code dir to the next host launch
+//   2. put ios/patch.c into IOSU and tell it (IPC 0xE0) to serve that code dir to the next host launch
 //   3. write sd:/wiiu/usbloader/pending.txt for the WiiU USB Loader plugin (content + save redirection)
 //   4. launch Daily Log as the host
-// Needs: the Mocha fork in Aroma's setup modules and WiiUUSBLoader.wps loaded.
+// Needs: Aroma's own Mocha, and WiiUUSBLoader.wps loaded.
 #include "forwarder_create.h"
 #include "carousel.h"
+#include "ios_patch.h"
 #include "usb_disc.h"
 #include "usb_partition.h"
 #include "wua.h"
@@ -50,45 +51,11 @@
 #define USB_WUA   "usb:/wiiu/wua" // where archives went up to v0.9.1: still read
 #define SD_ROOT   "fs:/vol/external01/"
 #define CACHE_DIR "wiiu/usbloader/cache" // relative to SD root (Mocha takes SD-relative paths)
-#define USB_CACHE "usb:/" CACHE_DIR       // a WUA's unpacked code, read by the Mocha fork through a map (sendCodeMap)
+#define USB_CACHE "usb:/" CACHE_DIR       // a WUA's unpacked code, read by ios/patch.c through a map (sendCodeMap)
 #define PENDING   SD_ROOT "wiiu/usbloader/pending.txt"
 
 #define SCREEN_W 1280
 #define SCREEN_H 720
-
-#define IPC_CUSTOM_USBLDR_SET_CODE_DIR 0xE0
-typedef struct __attribute((packed)) {
-    char codeDir[256];
-    char rpxName[64];
-} USBLDRCodeDirInfo;
-
-// Sent after USBLDRCodeDirInfo: the game's cos.xml memory values, which the Mocha fork gives the host instead of the
-// homebrew boost (Donkey Kong and Mario Kart 8 ran out of memory with the boost).
-#define USBLDR_COS_MAGIC 0x434F5331 // "COS1"
-typedef struct __attribute((packed)) {
-    uint32_t magic;
-    uint32_t max_size, avail_size, codegen_size, codegen_core, max_codesize, overlay_arena;
-    uint32_t num_workarea_heap_blocks, num_codearea_heap_blocks;
-    uint32_t default_stack_size[3], default_redzone_size[3], exception_stack_size[3];
-    uint32_t sdk_version; // app.xml <sdk_version> (decimal)
-} USBLDRCosValues;
-
-// Sent before USBLDRCodeDirInfo: where the code files lie on the USB drive, so the Mocha fork reads them from there and
-// nothing is copied to the SD card. Same definitions as in the fork's mcp_loadfile.c, see there for the reply.
-#define IPC_CUSTOM_USBLDR_SET_CODE_MAP 0xE1
-#define USBLDR_MAP_MAGIC   0x4D415031 // "MAP1"
-#define USBLDR_MAP_CODEDIR "@usb"     // as codeDir: use the map instead of a folder on the SD card
-typedef struct __attribute((packed)) {
-    uint32_t magic, sectorSize, fileCount, extentCount;
-    char device[16]; // "/dev/usb01"
-} USBLDRMapHeader; // then fileCount USBLDRMapFile, then extentCount USBLDRMapExtent
-typedef struct __attribute((packed)) {
-    char name[64];
-    uint32_t size, firstExtent, extentCount;
-} USBLDRMapFile;
-typedef struct __attribute((packed)) {
-    uint32_t fileOffset, sector, sectors; // fileOffset in bytes, sector from the start of the drive
-} USBLDRMapExtent;
 
 #define LOG(FMT, ...) WHBLogPrintf("[usbloadiine] " FMT, ##__VA_ARGS__)
 
@@ -944,10 +911,9 @@ static uint32_t fnv(uint32_t h, const uint8_t *p, size_t n) {
     return h;
 }
 
-// Sends the Mocha fork the place of every .rpx and .rpl on the USB drive (USBLDRMapHeader). It reads parts of each file
+// Sends the IOSU part (ios/patch.c) the place of every .rpx and .rpl on the USB drive (USBLDRMapHeader). It reads parts of each file
 // through that map while the drive is mounted here, like it will while the plugin has it mounted, and its checksums
-// must match what libfat reads. Returns 0 if the code can be read from the drive; otherwise it has to be copied (also
-// with an older Mocha fork, which ignores the command).
+// must match what libfat reads. Returns 0 if the code can be read from the drive; otherwise it has to be copied.
 #define MAP_MAX_FILES   64
 #define MAP_MAX_EXTENTS 512
 static int sendCodeMap(const CodeList *l) {
@@ -1028,7 +994,7 @@ static int sendCodeMap(const CodeList *l) {
     return ok ? 0 : -1;
 }
 
-// Unpacks a WUA's .rpx and .rpl files to the temporary folder on the USB drive and sends their map to the Mocha fork.
+// Unpacks a WUA's .rpx and .rpl files to the temporary folder on the USB drive and sends their map to the IOSU part.
 // Returns 0 if the code can be read from there. Otherwise the folder is removed again and the code goes to the SD card.
 static int unpackToUsb(const Game *g, CodeList *l, void *buf, size_t bufSize) {
     struct statvfs vfs;
@@ -1090,7 +1056,7 @@ static int prepareCode(const Game *g, char *rpx, size_t rpxSize, char *cacheRel,
     LOG("cache: removed %d old files from the SD card, %d from the USB drive", removed, removedUsb);
 
     // cos.xml <argstr> names the main .rpx; fall back to the only/first .rpx in code/.
-    // Its memory values go to the Mocha fork with the code dir.
+    // Its memory values go to the IOSU part with the code dir.
     rpx[0] = 0;
     memset(&gCos, 0, sizeof gCos);
     char *cos = readCodeFile(g, "cos.xml", 256 * 1024);
@@ -1223,7 +1189,7 @@ static int prepareCode(const Game *g, char *rpx, size_t rpxSize, char *cacheRel,
 
 static int launchGame(const Game *g) {
     if (g->problem[0]) return fail(g->isWua ? "This WUA can't be started" : "This game folder is incomplete", "%s", g->problem);
-    if (!gMochaOk) return fail("Mocha isn't running", "WiiU USB Loader needs Aroma with the WiiU USB Loader Mocha build.");
+    if (!gMochaOk) return fail("Mocha isn't running", "WiiU USB Loader needs Aroma.");
     if (gPluginLoaded == 0)
         return fail("The WiiU USB Loader plugin isn't installed", "Put WiiUUSBLoader.wps in sd:/wiiu/environments/aroma/plugins and restart the console.");
     uint64_t host = _SYSGetSystemApplicationTitleId(SYSTEM_APP_ID_DAILY_LOG);
@@ -1232,6 +1198,7 @@ static int launchGame(const Game *g) {
     char rpx[64], cacheRel[256];
     drawProgress(g, "Checking cached game code...", 0, 0);
     char err[128];
+    if (iosPatchInstall(err, sizeof err) != 0) return fail("This version of Mocha isn't supported", "%s", err);
     if (g->isWua && openArchive(g->folder, err, sizeof err) != 0) return fail("Can't read the WUA", "%s: %s", g->folder, err);
     int prepared = prepareCode(g, rpx, sizeof rpx, cacheRel, sizeof cacheRel);
     closeArchive();
@@ -1255,7 +1222,7 @@ static int launchGame(const Game *g) {
     int ires = sendCodeDir(cacheRel, rpx);
     if (ires != 0) {
         remove(PENDING);
-        return fail("The Mocha build doesn't support WiiU USB Loader", "Install the WiiU USB Loader Mocha build (IOS_Ioctl %d).", ires);
+        return fail("Can't prepare the console for the game", "IOS_Ioctl %d", ires);
     }
     LOG("launching %s (%s), rpx %s from sd:/%s, host %016llX", g->name, g->id, rpx, cacheRel, (unsigned long long) host);
     unmountUsb(); // the plugin mounts the drive again in the game's process
@@ -1587,7 +1554,7 @@ int main(int argc, char **argv) {
     gMochaOk              = mres == MOCHA_RESULT_SUCCESS;
     const DISC_INTERFACE *usb = &UsbLdr_usb_disc_interface;
     if (!gMochaOk) {
-        fail("Mocha isn't running", "WiiU USB Loader needs Aroma with the WiiU USB Loader Mocha build (%s).", Mocha_GetStatusStr(mres));
+        fail("Mocha isn't running", "WiiU USB Loader needs Aroma (%s).", Mocha_GetStatusStr(mres));
         screen = SCREEN_ERROR;
     } else if (!usb->startup() || !usb->isInserted()) {
         fail("No USB drive found", "Connect a FAT32 (MBR) USB drive with games in /wiiu/games, then restart.");
