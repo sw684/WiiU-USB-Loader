@@ -88,9 +88,13 @@ Up to v0.9.1 these went in `usb:/wiiu/wua/`. That folder is still read, but you 
 ## Usage
 
 Open *WiiU USB Loader*, pick a game, press **A**. The game's code is read straight from the USB drive.
-A `.wua` game's code is first unpacked to a temporary folder there, `usb:/wiiu/usbloader/cache/`, which is emptied on
-every launch: don't unplug the drive while it does that. If either isn't possible (no free space on the drive, for example), the code is copied to the SD card instead. Saves go to
-`sd:/wiiu/usbloader/saves/<title id>/`, kept apart from installed copies of the same game.
+
+A `.wua` game's code is unpacked to the USB drive on every launch, which can take a few seconds on a slow stick. Don't
+unplug the drive meanwhile. On FAT32 it goes to a temporary folder, `usb:/wiiu/usbloader/cache/`, which is emptied on the
+next launch; on NTFS it goes to [free space](#fat32-or-ntfs). If the code can't be read from the drive (no free space, for
+example), it's copied to the SD card instead.
+
+Saves go to `sd:/wiiu/usbloader/saves/<title id>/`, kept apart from installed copies of the same game.
 
 ### Choosing the USB drive
 
