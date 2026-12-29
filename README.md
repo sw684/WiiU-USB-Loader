@@ -206,7 +206,8 @@ With Docker instead: `docker build . -t wiiuusbloader-builder`, then
 
 - [Aroma](https://github.com/wiiu-env) (MochaPayload, ContentRedirectionModule, libmocha): Maschell and contributors
 - Loadiine: dimok and contributors
-- [Stroopwafel](https://github.com/StroopwafelCFW/stroopwafel) and its example plugins, for the one-file version
+- [Stroopwafel](https://github.com/StroopwafelCFW/stroopwafel): shinyquagsire23, jan-hofmeier and contributors. It loads the
+  one-file version and provides the hooks it's built on
 - `tools/bootLogoTex.tga` and `tools/bootMovie.h264`: Aroma's
   [homebrew_on_menu_plugin](https://github.com/wiiu-env/homebrew_on_menu_plugin) (GPL-3.0)
 - libfat: Michael "Chishm" Chisholm and contributors
