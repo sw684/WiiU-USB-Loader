@@ -8,7 +8,9 @@ Notes for Claude Code (and humans) working on this repo. The README covers users
 |---|---|---|---|
 | App (this repo) | sw684/WiiU-USB-Loader | `WiiUUSBLoader.wuhb` | `sd:/wiiu/apps/` |
 | Plugin | sw684/WiiU-USB-Loader-Plugin | `WiiUUSBLoader.wps` | `sd:/wiiu/environments/aroma/plugins/` |
-| Stroopwafel plugin | local repo, not on GitHub yet | `5usbldr.ipx`, with the other two inside | `sd:/wiiu/ios_plugins/` |
+| Stroopwafel plugin | sw684/WiiU-USB-Loader-Stroopwafel | `5usbldr.ipx`, with the other two inside | `sd:/wiiu/ios_plugins/` |
+
+`main` of the app and the Aroma plugin is the version for Aroma only (v0.11.0) and stays as it is. The one-file version is on their `stroopwafel` branches. To release it: tag both `stroopwafel-v1.2.3` (a `v*` tag would publish a release there), then tag the Stroopwafel repo `v1.2.3`, whose workflow builds all three and publishes `5usbldr.ipx`.
 
 Users install either `5usbldr.ipx` (needs Stroopwafel) or the first two. A change often spans several. Keep the version the same in all: `APP_VERSION` in `source/main.c`, `WUPS_PLUGIN_VERSION` in the plugin's `src/main.cpp`, `USBLDR_RELEASE` in the Stroopwafel plugin's `source/protocol.h`, and the release tags. The commands for `/dev/usbldr` are in that `protocol.h` and in `source/ios_patch.h`: change both.
 

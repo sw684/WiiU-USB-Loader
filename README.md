@@ -8,6 +8,10 @@
 > **AI disclosure:** the code was written by an AI (Anthropic's Claude). `libfat/` is an existing library with
 > AI-written patches ([libfat/README.md](libfat/README.md)).
 
+> [!NOTE]
+> This is the `stroopwafel` branch: the app that's inside the [one-file version for Stroopwafel](https://github.com/sw684/WiiU-USB-Loader-Stroopwafel). The version for
+> Aroma only is on the [`main` branch](https://github.com/sw684/WiiU-USB-Loader/tree/main).
+
 Run Wii U games, with their updates and DLC, from a **FAT32 or NTFS USB drive** on [Aroma](https://aroma.foryour.cafe/).
 Games are plain folders on the drive (Loadiine style) or `.wua` files (Cemu's compressed archive format), which are
 read directly without unpacking them. Saves go to the SD card.
@@ -17,7 +21,7 @@ There are two ways to install it. Both need Aroma:
 | | With Stroopwafel | With Aroma only |
 |---|---|---|
 | Needs | ISFShax and [Stroopwafel](https://github.com/StroopwafelCFW/stroopwafel) | nothing else |
-| Files | one: `5usbldr.ipx` | two: the app and the [plugin](https://github.com/sw684/WiiU-USB-Loader-Plugin) |
+| Files | one: [`5usbldr.ipx`](https://github.com/sw684/WiiU-USB-Loader-Stroopwafel/releases) | two: the app and the [plugin](https://github.com/sw684/WiiU-USB-Loader-Plugin) |
 | Where the app runs from | the console's memory, written there at every start | the SD card |
 
 ## Requirements
@@ -35,7 +39,7 @@ There are two ways to install it. Both need Aroma:
 
 ### With Stroopwafel: one file
 
-1. Copy `5usbldr.ipx` from the [release](https://github.com/sw684/WiiU-USB-Loader/releases) to `sd:/wiiu/ios_plugins/`, next to your
+1. Copy `5usbldr.ipx` from the [release](https://github.com/sw684/WiiU-USB-Loader-Stroopwafel/releases) to `sd:/wiiu/ios_plugins/`, next to your
    other Stroopwafel plugins.
 2. If you used the other version before, delete `sd:/wiiu/environments/aroma/plugins/WiiUUSBLoader.wps`. Also delete
    `sd:/wiiu/apps/WiiUUSBLoader.wuhb`, or you'll see two icons.
@@ -194,10 +198,10 @@ You need [devkitPro](https://devkitpro.org/wiki/Getting_Started) and two librari
    On Linux / macOS, use `sudo -E make install` if `/opt/devkitpro` isn't writable.
 4. **Build the app:**
    ```
-   git clone https://github.com/sw684/WiiU-USB-Loader.git
+   git clone -b stroopwafel https://github.com/sw684/WiiU-USB-Loader.git
    cd WiiU-USB-Loader && make
    ```
-   This produces `WiiUUSBLoader.wuhb`. `libfat/` is built by the Makefile.
+   This produces `WiiUUSBLoader.wuhb`, and the `.rpx` for [`5usbldr.ipx`](https://github.com/sw684/WiiU-USB-Loader-Stroopwafel#build). `libfat/` is built by the Makefile.
 
 With Docker instead: `docker build . -t wiiuusbloader-builder`, then
 `docker run --rm -v ${PWD}:/project wiiuusbloader-builder make`.
