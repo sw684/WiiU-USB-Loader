@@ -8,7 +8,7 @@ title.pack is the same folder in one file, for the Stroopwafel plugin to carry a
 """
 import os, re, shutil, struct, sys, zlib
 
-TITLE_ID = 0x0005000055534C44  # "USLD"; not a retail id
+TITLE_ID = 0x0005000055534C44  # "USLD"; not a retail id. Also in source/title_id.h
 NAME, AUTHOR = 'WiiU USB Loader', 'sw684'
 
 

@@ -5,6 +5,9 @@
 #include <coreinit/dynload.h>
 #include <cstdio>
 #include <cstdlib>
+#include <sys/stat.h>
+#include <sysapp/title.h>
+#include "title_id.h"
 
 // The loader's own path from the SD card root
 static std::string appPath() {
@@ -21,6 +24,12 @@ static std::string appPath() {
     std::string name = result.substr(result.rfind('/') + 1);
     // wiiload runs a temporary file, which a forwarder can't rely on
     return (name.empty() || name.rfind("temp", 0) == 0) ? "wiiu/apps/WiiUUSBLoader.wuhb" : result;
+}
+
+int forwarderCanStart(void) {
+    if (SYSCheckTitleExists(USBLDR_TITLE_ID)) return 1;
+    struct stat st;
+    return stat(("fs:/vol/external01/" + appPath()).c_str(), &st) == 0;
 }
 
 int forwarderCreate(const char *target, const char *folder, const char *name, const char *author,

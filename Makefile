@@ -202,7 +202,7 @@ $(OFILES_SRC)	: $(HFILES_BIN)
 	@$(bin2o)
 
 # The program inside each forwarder
-forwarder.elf: $(FORWARDER)/forwarder.cpp
+forwarder.elf: $(FORWARDER)/forwarder.cpp $(FORWARDER)/../source/title_id.h
 	@echo $(notdir $<)
 	@$(CXX) -O2 -Wall -ffunction-sections $(MACHDEP) -D__WIIU__ -D__WUT__ -I$(WUT_ROOT)/include $< $(RPXSPECS) -L$(WUT_ROOT)/lib -lwut -o $@
 

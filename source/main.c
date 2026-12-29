@@ -48,7 +48,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
-#define APP_VERSION "v0.11.0" // keep in step with the plugin and the release tag
+#define APP_VERSION "v0.12.0" // keep in step with both plugins and the release tag
 #define USB_GAMES "usb:/wiiu/games"
 #define USB_WUA   "usb:/wiiu/wua" // where archives went up to v0.9.1: still read
 #define SD_ROOT   "fs:/vol/external01/"
@@ -1710,6 +1710,8 @@ static int removeForwarder(const Game *g) {
 
 static int makeForwarder(const Game *g) {
     if (g->problem[0]) return fail(g->isWua ? "This WUA can't be started" : "This game folder is incomplete", "%s", g->problem);
+    if (!forwarderCanStart())
+        return fail("A shortcut couldn't start the loader", "Put WiiUUSBLoader.wuhb in sd:/wiiu/apps, or install 5usbldr.ipx.");
 
     char target[512], old[512], err[128], author[128] = "WiiU USB Loader";
     forwarderPaths(g, target, old, sizeof target);

@@ -12,16 +12,19 @@ Run Wii U games, with their updates and DLC, from a **FAT32 or NTFS USB drive** 
 Games are plain folders on the drive (Loadiine style) or `.wua` files (Cemu's compressed archive format), which are
 read directly without unpacking them. Saves go to the SD card.
 
-You need both parts:
+There are two ways to install it. Both need Aroma:
 
-| Part | Repo | SD card path |
+| | With Stroopwafel | With Aroma only |
 |---|---|---|
-| **App**: lists and starts games | this repo | `wiiu/apps/WiiUUSBLoader.wuhb` |
-| **Plugin**: gives the game its files from USB | [WiiU-USB-Loader-Plugin](https://github.com/sw684/WiiU-USB-Loader-Plugin) | `wiiu/environments/aroma/plugins/WiiUUSBLoader.wps` |
+| Needs | ISFShax and [Stroopwafel](https://github.com/StroopwafelCFW/stroopwafel) | nothing else |
+| Files | one: `5usbldr.ipx` | two: the app and the [plugin](https://github.com/sw684/WiiU-USB-Loader-Plugin) |
+| Where the app runs from | the console's memory, written there at every start | the SD card |
 
 ## Requirements
 
 - A Wii U on an up-to-date **Aroma** (firmware 5.5.x, Mocha v0.2.5 or later) with an SD card.
+- For the one-file version: **ISFShax** and **Stroopwafel**, already installed and working. Installing ISFShax changes the
+  console's system storage: follow its own guide. The loader doesn't install or change either of them.
 - A USB drive formatted **FAT32** or **NTFS** (not exFAT) with an **MBR** partition table. For FAT32, drives over 32 GB
   need a tool such as *guiformat*. Up to 2 TB with 512-byte sectors, 16 TB with 4K sectors (detected automatically).
   See [FAT32 or NTFS](#fat32-or-ntfs).
@@ -29,6 +32,22 @@ You need both parts:
 - Your own game dumps (`code` / `content` / `meta`), and optionally their update and DLC, or your own `.wua` files.
 
 ## Installation
+
+### With Stroopwafel: one file
+
+1. Copy `5usbldr.ipx` from the [release](https://github.com/sw684/WiiU-USB-Loader/releases) to `sd:/wiiu/ios_plugins/`, next to your
+   other Stroopwafel plugins.
+2. If you used the other version before, delete `sd:/wiiu/environments/aroma/plugins/WiiUUSBLoader.wps`. Also delete
+   `sd:/wiiu/apps/WiiUUSBLoader.wuhb`, or you'll see two icons.
+3. Power the console fully off and on. *WiiU USB Loader* is on the Wii U Menu.
+
+The app and the Aroma plugin are inside that file. When the console starts, the app is written to a drive the system keeps in
+memory, which makes the start about a second longer. It's gone when the console is turned off. Don't move or delete it in the
+console's Data Management.
+
+To update, replace the file. To remove the loader, delete it. Power the console fully off and on after either.
+
+### With Aroma only: app and plugin
 
 1. Download the latest release zip of the [app](https://github.com/sw684/WiiU-USB-Loader/releases) and the
    [plugin](https://github.com/sw684/WiiU-USB-Loader-Plugin/releases).
@@ -40,7 +59,7 @@ When updating, update the app and the plugin together.
 Up to v0.9.2 the loader also needed a modified Mocha (`00_mocha.rpx`). It doesn't any more: run the Aroma Updater to get
 the normal one back. The app still works if you leave the modified one in place.
 
-The app adds the code it needs to the console's memory when you start a game. Nothing is installed for that, and it's
+Installed this way, the app adds the code it needs to the console's memory when you start a game. Nothing is installed for that, and it's
 gone when the console is turned off. If it doesn't recognize your version of Mocha, it says so and changes nothing.
 
 ## FAT32 or NTFS
@@ -96,6 +115,18 @@ example), it's copied to the SD card instead.
 
 Saves go to `sd:/wiiu/usbloader/saves/<title id>/`, kept apart from installed copies of the same game.
 
+### Files on the SD card
+
+Everything the loader makes is in `sd:/wiiu/usbloader/`, except shortcuts:
+
+| | |
+|---|---|
+| `saves/` | your saves: **back these up** |
+| `art/` | [cover art](#cover-art), downloaded again if you delete it |
+| `settings.txt` | list or cover view, and the chosen USB drive; made when you change one of them |
+| `cache/` | a game's code, only if it can't be read from the USB drive; emptied on the next launch |
+| `pending.txt` | the game to start; not used with Stroopwafel, and deleted when the game starts |
+
 ### Choosing the USB drive
 
 With several USB drives or partitions, press **+** to see them all and choose the one to read games from. The choice is
@@ -114,6 +145,9 @@ while a game is running from it.
 Press **Y** on a game to put it on the Wii U Menu, and **Y** again to remove it. Shortcuts are files in
 `sd:/wiiu/apps/WiiUUSBLoader/`: if the game is no longer on the drive, delete its file there.
 A shortcut looks for its game on the drive chosen in the app.
+
+Shortcuts work with both ways to install. Ones made before v0.12.0 need the `.wuhb` file in `sd:/wiiu/apps/`: remove and add
+them again to use them with only the one-file version.
 
 ### Cover art
 
@@ -172,6 +206,9 @@ With Docker instead: `docker build . -t wiiuusbloader-builder`, then
 
 - [Aroma](https://github.com/wiiu-env) (MochaPayload, ContentRedirectionModule, libmocha): Maschell and contributors
 - Loadiine: dimok and contributors
+- [Stroopwafel](https://github.com/StroopwafelCFW/stroopwafel) and its example plugins, for the one-file version
+- `tools/bootLogoTex.tga` and `tools/bootMovie.h264`: Aroma's
+  [homebrew_on_menu_plugin](https://github.com/wiiu-env/homebrew_on_menu_plugin) (GPL-3.0)
 - libfat: Michael "Chishm" Chisholm and contributors
 - Cover view and Wii U Menu shortcuts: [Ploggy](https://github.com/Ploggy). The shortcut code is adapted from
   [Maelle](https://github.com/michyprima/Maelle) by michyprima (GPLv3)

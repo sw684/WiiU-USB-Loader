@@ -2,14 +2,17 @@
 
 Notes for Claude Code (and humans) working on this repo. The README covers users and building; this file covers how the project works and what has already been learned the hard way.
 
-## The project is two repos
+## The project is three repos
 
 | Part | Repo | Output | Installed at |
 |---|---|---|---|
 | App (this repo) | sw684/WiiU-USB-Loader | `WiiUUSBLoader.wuhb` | `sd:/wiiu/apps/` |
 | Plugin | sw684/WiiU-USB-Loader-Plugin | `WiiUUSBLoader.wps` | `sd:/wiiu/environments/aroma/plugins/` |
+| Stroopwafel plugin | local repo, not on GitHub yet | `5usbldr.ipx`, with the other two inside | `sd:/wiiu/ios_plugins/` |
 
-Both are needed, and a change often spans both. Keep the version the same in both: `APP_VERSION` in `source/main.c`, `WUPS_PLUGIN_VERSION` in the plugin's `src/main.cpp`, and the release tags.
+Users install either `5usbldr.ipx` (needs Stroopwafel) or the first two. A change often spans several. Keep the version the same in all: `APP_VERSION` in `source/main.c`, `WUPS_PLUGIN_VERSION` in the plugin's `src/main.cpp`, `USBLDR_RELEASE` in the Stroopwafel plugin's `source/protocol.h`, and the release tags. The commands for `/dev/usbldr` are in that `protocol.h` and in `source/ios_patch.h`: change both.
+
+With `5usbldr.ipx` there, the app uses it for everything under "Code in IOSU" below (`iosPatchInstall` finds `/dev/usbldr` and adds nothing to Mocha), and hands the packed Aroma plugin to Aroma at launch (`source/aroma_plugin.c`).
 
 Up to v0.9.2 there was a third part, a fork of Mocha (sw684/MochaPayload). The app now adds that code to stock Mocha at run
 time (see "Code in IOSU"). It still works with the fork installed: then it uses the fork's code and adds nothing.
@@ -55,7 +58,7 @@ time (see "Code in IOSU"). It still works with the fork installed: then it uses 
   libjpeg each time (`decodeJpg`). `main.c` has the touch code.
 - The chosen partition is in `sd:/wiiu/usbloader/settings.txt` (`drive=`, `auto`: automatic; `view=` is `covers` or `list`). It's recognized by serial number, start
   and size, not by port. A chosen drive that's missing is an error: never fall back to another one.
-- `source/forwarder_create.*`, `source/wuhb.*`, `forwarder/`: Wii U Menu shortcuts, small `.wuhb` files that start the app
+- `source/forwarder_create.*`, `source/wuhb.*`, `forwarder/`: Wii U Menu shortcuts, small `.wuhb` files that start the title from `5usbldr.ipx` if it exists, else the `.wuhb` on the SD card,
   with `usbgame:<folder or WUA name>`.
 - `source/usb_disc.*`, `usb_partition.*`: libfat disc interface over libmocha's raw USB access, and the list of drives and partitions (MBR with logical ones,
   GPT, none). Listing only reads: libfat can write free space info when it mounts, so only the partition in use is mounted. The plugin has identical copies: change both.
