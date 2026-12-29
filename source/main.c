@@ -460,6 +460,7 @@ typedef struct {
     int isWua;        // 0: folder of files, 1: .wua archive
     char folder[256]; // name in usb:/wiiu/games: the game's folder, or the archive (file or chunk folder)
     char id[32];      // "[AKBE01]" in the folder name, or the title id
+    char saveId[32];  // folder in saves/: the title id, so all copies of a game share it
     char id6[8];      // GameTDB ID, from meta.xml
     char name[256];   // meta.xml longname_en, or the folder name
     char problem[128];// why it can't be launched (empty if fine)
@@ -597,6 +598,7 @@ static void findTitles(Game *g) {
     }
     if (!baseTid[0]) { snprintf(g->problem, sizeof g->problem, "no base game in the archive (only an update or DLC?)"); return; }
     snprintf(g->id, sizeof g->id, "%s", baseTid);
+    snprintf(g->saveId, sizeof g->saveId, "%s", baseTid);
     for (uint32_t i = 0; i < wuaDirCount(gWua, WUA_ROOT); i++) {
         int32_t c = wuaDirChild(gWua, WUA_ROOT, i);
         char n[256], tid[17];
@@ -743,6 +745,8 @@ static void scanFolders(void) {
             free(xml);
         }
         if (!g->id[0]) snprintf(g->id, sizeof g->id, "game%d", gGameCount);
+        snprintf(g->saveId, sizeof g->saveId, "%s", strlen(tid) == 16 && strspn(tid, "0123456789abcdefABCDEF") == 16 ? tid : g->id);
+        if (g->saveId[0] == '0') for (char *c = g->saveId; *c; c++) *c = (char) tolower((unsigned char) *c); // like a WUA's
 
         snprintf(path, sizeof path, USB_GAMES "/%s/code", g->folder);
         if (!g->problem[0] && !isDir(path)) snprintf(g->problem, sizeof g->problem, "no code/ folder");
@@ -766,6 +770,15 @@ static void scanGames(void) {
     scanWuas(USB_GAMES);
     scanWuas(USB_WUA);
     if (gGameCount > 1) qsort(gGames, gGameCount, sizeof(Game), cmpGames);
+    // Different games with the same text in brackets ("[USA]") have had one save folder together. That one can't be
+    // given to either of them, so they go on using it
+    for (int i = 0; i < gGameCount; i++)
+        for (int j = i + 1; j < gGameCount; j++) {
+            Game *a = &gGames[i], *b = &gGames[j];
+            if (a->isWua || b->isWua || strcasecmp(a->id, b->id) || !strcasecmp(a->saveId, b->saveId)) continue;
+            snprintf(a->saveId, sizeof a->saveId, "%s", a->id);
+            snprintf(b->saveId, sizeof b->saveId, "%s", b->id);
+        }
 }
 
 // ---------------------------------------------------------------- environment checks
@@ -1294,7 +1307,7 @@ static int launchGame(const Game *g) {
     if (g->hasUpdate) snprintf(update, sizeof update, g->isWua ? "update=%s " : "update ", g->wuaUpd);
     if (g->hasDlc) snprintf(dlc, sizeof dlc, "dlc=%s,%s,%s ", g->dlcTid, g->dlcVer, g->dlcGroup);
     if (g->hasDlc && g->isWua) snprintf(dlcDir, sizeof dlcDir, "dlcdir=%s ", g->wuaDlc);
-    int length = snprintf(note, sizeof note, "%s\n%s\ndrive=%s %s%s%s%s\n", g->folder, g->id, drive, wua, update, dlc, dlcDir);
+    int length = snprintf(note, sizeof note, "%s\n%s\ndrive=%s %s%s%s%s\n", g->folder, g->saveId, drive, wua, update, dlc, dlcDir);
     if (length < 0 || length >= (int) sizeof note) return fail("Can't start this game", "Its launch note is too long");
     if (g->hasDlc) LOG("DLC %s v%s group %s", g->dlcTid, g->dlcVer, g->dlcGroup);
 

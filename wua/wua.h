@@ -64,6 +64,25 @@ void wuaStats(const Wua *w, uint64_t *blocks, uint64_t *reads, uint64_t *rawByte
 typedef void (*WuaLimitFn)(void *user, uint64_t fileEnd);
 void wuaSetLimitFn(Wua *w, WuaLimitFn fn);
 
+// Optional: big reads can have their blocks decompressed elsewhere, e.g. by several threads (see the plugin's
+// decode_workers.cpp). The function decodes all count jobs, in any order, and returns 0, or -1 if one failed. It is
+// called from wuaRead with at least WUA_MIN_JOBS and at most WUA_MAX_JOBS whole blocks; src and dst stay valid until it returns.
+#define WUA_MIN_JOBS 3
+#define WUA_MAX_JOBS 64
+typedef struct {
+    const uint8_t *src;
+    uint8_t *dst; // WUA_BLOCK_SIZE
+    uint32_t srcSize;
+} WuaJob;
+typedef int (*WuaDecodeFn)(void *user, const WuaJob *jobs, int count);
+// written (may be NULL) is called for everything wuaRead itself puts in the caller's buffer, but not for those jobs.
+typedef void (*WuaWrittenFn)(void *p, uint32_t size);
+void wuaSetDecodeFn(Wua *w, WuaDecodeFn fn, void *user, WuaWrittenFn written);
+// A decoder of one's own per thread, in memory of wuaDecoderSize() bytes. NULL if that failed.
+size_t wuaDecoderSize(void);
+void *wuaDecoderInit(void *mem);
+int wuaDecode(void *decoder, const WuaJob *job); // 0, or -1
+
 // Where a file's compressed data lies in the whole archive: [*first, *end) (for tests: which chunk holds it).
 // Returns 0, or -1 for a directory, an empty file or a bad node.
 int wuaFileArchiveRange(const Wua *w, int32_t node, uint64_t *first, uint64_t *end);

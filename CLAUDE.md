@@ -117,7 +117,7 @@ There is no emulator path; test on real hardware running Aroma.
 - Read and write whole files on the SD card with one `open`/`read`/`write`; many small calls (`SDL_SaveBMP`, row by row) are
   very slow. Don't touch the SD card in frames that animate.
 - MK8 logs `Could not load acquired RPL "mvplayer-gui"` on every start. The game doesn't have that file; it's harmless.
-- Saves go to the SD card, not the USB drive, so they stay separate from installed copies of the same game.
+- Saves go to the SD card, not the USB drive, so they stay separate from installed copies of the same game. `Game.saveId` (the title id) names the save folder, so folder and WUA copies share it; `Game.id` (the `[...]` in the folder name) is for the list, shortcuts and cache. The app doesn't move old saves.
 - Games need their own cos.xml memory values; with the homebrew defaults DK Tropical Freeze and MK8 ran out of memory.
 - A scan of 56 games takes about 2.7 seconds; that was judged acceptable (similar to USB Loader GX).
 

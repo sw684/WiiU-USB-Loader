@@ -48,6 +48,10 @@ struct Wua {
     uint8_t *raw, *rawMem;
     uint32_t rawSize;
     uint64_t statBlocks, statReads, statRaw;
+    WuaDecodeFn decodeMany; // big reads: whole blocks go here (NULL: decoded one by one)
+    void *decodeUser;
+    WuaWrittenFn written;
+    WuaJob jobs[WUA_MAX_JOBS];
     WuaLimitFn limit; // told where the file being read ends in the archive, before each read (read-ahead)
 };
 
@@ -286,6 +290,41 @@ static int decode(Wua *w, const uint8_t *src, uint32_t srcSize, uint8_t *dst) {
     return (!ZSTD_isError(r) && r == WUA_BLOCK_SIZE) ? 0 : -1;
 }
 
+size_t wuaDecoderSize(void) { return ZSTD_estimateDCtxSize() + 64; }
+
+void *wuaDecoderInit(void *mem) {
+    return ZSTD_initStaticDCtx((void *) (((uintptr_t) mem + 63) & ~(uintptr_t) 63), ZSTD_estimateDCtxSize());
+}
+
+int wuaDecode(void *decoder, const WuaJob *j) {
+    if (j->srcSize == WUA_BLOCK_SIZE) { memcpy(j->dst, j->src, WUA_BLOCK_SIZE); return 0; }
+    size_t r = ZSTD_decompressDCtx(decoder, j->dst, WUA_BLOCK_SIZE, j->src, j->srcSize);
+    return (!ZSTD_isError(r) && r == WUA_BLOCK_SIZE) ? 0 : -1;
+}
+
+void wuaSetDecodeFn(Wua *w, WuaDecodeFn fn, void *user, WuaWrittenFn written) {
+    w->decodeMany = fn;
+    w->decodeUser = user;
+    w->written    = written;
+}
+
+static void written(const Wua *w, uint8_t *p, uint32_t size) {
+    if (w->written) w->written(p, size);
+}
+
+// The whole blocks collected from one read
+static int decodeJobs(Wua *w, int count) {
+    if (w->decodeMany && count >= WUA_MIN_JOBS) {
+        w->statBlocks += (uint64_t) count;
+        return w->decodeMany(w->decodeUser, w->jobs, count);
+    }
+    for (int i = 0; i < count; i++) {
+        if (decode(w, w->jobs[i].src, w->jobs[i].srcSize, w->jobs[i].dst) != 0) return -1;
+        written(w, w->jobs[i].dst, WUA_BLOCK_SIZE);
+    }
+    return 0;
+}
+
 static CacheSlot *cacheFind(Wua *w, uint64_t b) {
     for (int i = 0; i < w->cacheCount; i++)
         if (w->cache[i].block == b) { w->cache[i].age = ++w->tick; return &w->cache[i]; }
@@ -321,6 +360,7 @@ int64_t wuaRead(Wua *w, int32_t n, uint64_t offset, void *buf, uint64_t len) {
         CacheSlot *s = cacheFind(w, b);
         if (s) {
             memcpy(out, s->data + bo, n1);
+            written(w, out, n1);
             pos += n1;
             out += n1;
             continue;
@@ -344,6 +384,7 @@ int64_t wuaRead(Wua *w, int32_t n, uint64_t offset, void *buf, uint64_t len) {
         if (w->limit) w->limit(w->user, fileEnd);
         if (w->read(w->user, w->dataOffset + rawOff, w->raw, rawLen) != 0) return -1;
         const uint8_t *src = w->raw;
+        int jobs           = 0;
         for (uint64_t k = first; k <= b; k++) {
             uint64_t o;
             blockLocation(w, k, &o, &sz);
@@ -352,7 +393,12 @@ int64_t wuaRead(Wua *w, int32_t n, uint64_t offset, void *buf, uint64_t len) {
             uint32_t cnt    = WUA_BLOCK_SIZE - from;
             if (cnt > end - pos) cnt = (uint32_t) (end - pos);
             if (from == 0 && cnt == WUA_BLOCK_SIZE) {
-                if (decode(w, src, sz, out) != 0) return -1; // whole block wanted: straight into the caller's buffer
+                // whole block wanted: straight into the caller's buffer
+                w->jobs[jobs++] = (WuaJob) {src, out, sz};
+                if (jobs == WUA_MAX_JOBS) {
+                    if (decodeJobs(w, jobs) != 0) return -1;
+                    jobs = 0;
+                }
             } else {
                 CacheSlot *v = cacheVictim(w);
                 v->block     = UINT64_MAX;
@@ -360,11 +406,13 @@ int64_t wuaRead(Wua *w, int32_t n, uint64_t offset, void *buf, uint64_t len) {
                 v->block = k;
                 v->age   = ++w->tick;
                 memcpy(out, v->data + from, cnt);
+                written(w, out, cnt);
             }
             src += sz;
             pos += cnt;
             out += cnt;
         }
+        if (decodeJobs(w, jobs) != 0) return -1;
     }
     return (int64_t) len;
 }

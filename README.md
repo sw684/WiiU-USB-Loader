@@ -118,6 +118,11 @@ next launch; on NTFS it goes to [free space](#fat32-or-ntfs). If the code can't 
 example), it's copied to the SD card instead.
 
 Saves go to `sd:/wiiu/usbloader/saves/<title id>/`, kept apart from installed copies of the same game.
+A game's folder and `.wua` copies share one save.
+
+Up to v0.12.0 a folder with a different ID in its name, like `Game [ARKE01]`, had its own save in `saves/ARKE01/`. To go on
+with it, rename that folder to the game's title ID (`title_id` in its `meta/meta.xml`). If there's a folder with that name
+already, from the `.wua` copy, move it away first.
 
 ### Files on the SD card
 
