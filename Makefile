@@ -43,17 +43,21 @@ DRC_SPLASH	:=
 #-------------------------------------------------------------------------------
 # options for code generation
 #-------------------------------------------------------------------------------
-CFLAGS	:=	-g -Wall -O2 -ffunction-sections \
+# No unwind tables: nothing here catches C++ exceptions, and they'd be 200 KB of the .rpx
+CFLAGS	:=	-g -Wall -O2 -ffunction-sections -fno-unwind-tables -fno-asynchronous-unwind-tables \
 			$(MACHDEP)
 
 CFLAGS	+=	$(INCLUDE) -D__WIIU__ -D__WUT__
 
-CXXFLAGS	:= $(CFLAGS)
+CFLAGS	+=	$(shell $(DEVKITPRO)/portlibs/wiiu/bin/powerpc-eabi-pkg-config --cflags freetype2 harfbuzz)
+
+CXXFLAGS	:= $(CFLAGS) -fno-exceptions
 
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-g $(ARCH) $(RPXSPECS) -Wl,-Map,$(notdir $*.map)
 
-LIBS	:= -lfat -lmocha $(shell $(DEVKITPRO)/portlibs/wiiu/bin/powerpc-eabi-pkg-config --libs SDL2_image libcurl) -ljpeg -lSDL2_ttf -lharfbuzz -lfreetype -lbz2 -lpng -lz -lbrotlidec -lbrotlicommon -lSDL2 -lstdc++ -lm -lwut
+# Without -lharfbuzz, a third of the app: source/hb_lite.c has what SDL2_ttf needs of it
+LIBS	:= -lfat -lmocha $(shell $(DEVKITPRO)/portlibs/wiiu/bin/powerpc-eabi-pkg-config --libs SDL2_image libcurl) -ljpeg -lSDL2_ttf -lfreetype -lbz2 -lpng -lz -lbrotlidec -lbrotlicommon -lSDL2 -lstdc++ -lm -lwut
 
 #-------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level
@@ -166,8 +170,22 @@ DEPENDS	:=	$(OFILES:.o=.d)
 all	:	$(OUTPUT).wuhb
 
 $(OUTPUT).wuhb	:	$(OUTPUT).rpx
+$(OUTPUT).elf	:	$(OFILES) small/done
+
+# The libraries without their unwind tables, found first through -Lsmall
+SMALL_LIBS	:=	$(filter-out stdc++ m wut,$(patsubst -l%,%,$(filter -l%,$(sort $(LIBS)))))
+LIBPATHS	:=	-Lsmall $(LIBPATHS)
+small/done	:	$(CURDIR)/../Makefile $(wildcard $(TOPDIR)/libfat/wiiu/lib/*.a)
+	@mkdir -p small
+	@for l in $(SMALL_LIBS); do for d in $(patsubst -L%,%,$(filter-out -Lsmall,$(LIBPATHS))); do \
+		if [ -f $$d/lib$$l.a ]; then $(OBJCOPY) -R .eh_frame -R .rela.eh_frame $$d/lib$$l.a small/lib$$l.a || exit 1; break; fi; done; done
+	@touch $@
+
+# The .elf keeps the names of all functions, for crash logs; the .rpx only has the ones it needs to be loaded
 $(OUTPUT).rpx	:	$(OUTPUT).elf
-$(OUTPUT).elf	:	$(OFILES)
+	@$(OBJCOPY) --strip-unneeded $< small/$(notdir $<)
+	@elf2rpl small/$(notdir $<) $@
+	@echo built ... $(notdir $@)
 
 $(OFILES_SRC)	: $(HFILES_BIN)
 

@@ -59,7 +59,6 @@ void carouselInit(int count) {
     gCount = gCase ? count : 0;
     if (gLock) return; // the rest once only
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    IMG_Init(IMG_INIT_JPG | IMG_INIT_PNG); // here, as it isn't safe to do from several threads
     gLock   = SDL_CreateMutex();
     gDecode = SDL_CreateMutex();
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1"); // smooth scaling for textures made from now on
@@ -214,9 +213,18 @@ static SDL_Surface *decodeJpg(const Buf *b, int tallW, int wideW) {
     return img;
 }
 
+// IMG_LoadPNG_RW and not IMG_Load_RW, which would build SDL2_image's other formats into the app
+static SDL_Surface *loadPng(const void *data, size_t size) {
+    SDL_RWops *in = SDL_RWFromConstMem(data, (int) size);
+    if (!in) return NULL;
+    SDL_Surface *img = IMG_LoadPNG_RW(in);
+    SDL_RWclose(in);
+    return img;
+}
+
 static SDL_Surface *shrink(const Buf *b, int tallW, int wideW, Uint32 format) {
     SDL_LockMutex(gDecode);
-    SDL_Surface *img = IMG_Load_RW(SDL_RWFromConstMem(b->data, (int) b->size), 1), *out = NULL;
+    SDL_Surface *img = loadPng(b->data, b->size), *out = NULL;
     SDL_Surface *src = img ? SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_RGBA32, 0) : NULL;
     SDL_FreeSurface(img);
     int maxW = src && src->w < src->h ? tallW : wideW;
@@ -629,7 +637,7 @@ static void drawDisc(SDL_Renderer *ren, const Case *g, float yaw, float x, float
 // The default disc, for games with no disc art: the built-in "Wii U DISC" picture
 static SDL_Texture *standIn(SDL_Renderer *ren) {
     if (gStand) return gStand;
-    SDL_Surface *pic = IMG_Load_RW(SDL_RWFromConstMem(default_disc_png, (int) default_disc_png_size), 1);
+    SDL_Surface *pic = loadPng(default_disc_png, default_disc_png_size);
     if (pic) {
         gStand = SDL_CreateTextureFromSurface(ren, pic);
         SDL_FreeSurface(pic);

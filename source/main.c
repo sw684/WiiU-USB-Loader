@@ -5,11 +5,12 @@
 //   1. empty sd:/wiiu/usbloader/cache, then copy its code/ folder to cache/<ID>/code; with an update/ folder,
 //      update/code is merged over it into cache/<ID>/code-v<update version> (from a WUA: the same, extracted)
 //   2. put ios/patch.c into IOSU and tell it (IPC 0xE0) to serve that code dir to the next host launch
-//   3. write sd:/wiiu/usbloader/pending.txt for the WiiU USB Loader plugin (content + save redirection)
+//   3. leave a note in the Stroopwafel plugin (without it: sd:/wiiu/usbloader/pending.txt) for the WiiU USB Loader plugin (content + save redirection)
 //   4. launch Daily Log as the host
 // Needs: Aroma's own Mocha, and WiiUUSBLoader.wps loaded.
 #include "forwarder_create.h"
 #include "carousel.h"
+#include "aroma_plugin.h"
 #include "ios_patch.h"
 #include "ntfs_dev.h"
 #include "usb_disc.h"
@@ -771,11 +772,11 @@ static void scanGames(void) {
 
 static int gMochaOk, gUsbMounted;
 
-// The plugin loads at boot from Aroma's plugins folder. (Asking Aroma which plugins are loaded needs the
-// homebrew_wupsbackend module, which this Aroma doesn't have: linking it made the launcher fail to load, 160-2203.)
+// The plugin comes with the Stroopwafel plugin, and gets loaded when a game is launched. Without that one, it loads at boot
+// from Aroma's plugins folder.
 static void checkPlugin(void) {
     struct stat st;
-    gPluginLoaded = stat(SD_ROOT "wiiu/environments/aroma/plugins/WiiUUSBLoader.wps", &st) == 0;
+    gPluginLoaded = aromaPluginSize() != 0 || stat(SD_ROOT "wiiu/environments/aroma/plugins/WiiUUSBLoader.wps", &st) == 0;
 }
 
 static void unmountUsb(void) {
@@ -821,7 +822,7 @@ static void parseCos(const char *xml) {
 }
 
 static int sendCodeDir(const char *codeDir, const char *rpxName) {
-    int fd = IOS_Open("/dev/mcp", (IOSOpenMode) 0);
+    int fd = iosPatchOpen();
     if (fd < 0) return fd;
     static uint32_t io[(sizeof(USBLDRCodeDirInfo) + sizeof(USBLDRCosValues) + 4 + 63) / 4] __attribute__((aligned(0x40))); // IOS: 64-byte aligned
     memset(io, 0, sizeof io);
@@ -997,7 +998,7 @@ static int sendCodeMap(const CodeList *l) {
     in.h.extentCount = ne;
     memcpy(in.rest + nf * sizeof(USBLDRMapFile), mapExt, ne * sizeof(USBLDRMapExtent));
 
-    int fd = IOS_Open("/dev/mcp", (IOSOpenMode) 0);
+    int fd = iosPatchOpen();
     if (fd < 0) return -1;
     uint32_t size = 4 + sizeof in.h + nf * sizeof(USBLDRMapFile) + ne * sizeof(USBLDRMapExtent);
     int res       = IOS_Ioctl(fd, 100, &in, size, out, 4 + 4 * nf);
@@ -1281,26 +1282,40 @@ static int launchGame(const Game *g) {
     closeArchive();
     if (prepared != 0) return -1;
     drawProgress(g, "Starting...", 1, 1);
+    if (aromaPluginLoad(err, sizeof err) != 0) return fail("The Aroma plugin can't be loaded", "%s", err);
 
-    FILE *pf = fopen(PENDING, "w");
-    if (!pf) return fail("Can't write to the SD card", "pending.txt (errno %d)", errno);
     // Line 1: folder or archive name, line 2: id (save folder), line 3: space-separated options for the plugin:
     //   folder: "update" (merge update/content), "dlc=<title id>,<version>,<group id>"
     //   WUA:    "wua=<base title folder>", "update=<title folder>", the same dlc=, and "dlcdir=<title folder>"
     //   both:   "drive=<partition>": the one this app uses (usbPartitionToText)
-    char drive[USB_PARTITION_TEXT];
+    char drive[USB_PARTITION_TEXT], wua[80] = "", update[80] = "", dlc[96] = "", dlcDir[80] = "", note[USBLDR_LAUNCH_MAX + 1];
     usbPartitionToText(&gDrives[gDrive], drive, sizeof drive);
-    fprintf(pf, "%s\n%s\ndrive=%s ", g->folder, g->id, drive);
-    if (g->isWua) fprintf(pf, "wua=%s ", g->wuaBase);
-    if (g->hasUpdate) fprintf(pf, g->isWua ? "update=%s " : "update ", g->wuaUpd);
-    if (g->hasDlc) fprintf(pf, "dlc=%s,%s,%s ", g->dlcTid, g->dlcVer, g->dlcGroup);
-    if (g->hasDlc && g->isWua) fprintf(pf, "dlcdir=%s ", g->wuaDlc);
-    fprintf(pf, "\n");
+    if (g->isWua) snprintf(wua, sizeof wua, "wua=%s ", g->wuaBase);
+    if (g->hasUpdate) snprintf(update, sizeof update, g->isWua ? "update=%s " : "update ", g->wuaUpd);
+    if (g->hasDlc) snprintf(dlc, sizeof dlc, "dlc=%s,%s,%s ", g->dlcTid, g->dlcVer, g->dlcGroup);
+    if (g->hasDlc && g->isWua) snprintf(dlcDir, sizeof dlcDir, "dlcdir=%s ", g->wuaDlc);
+    int length = snprintf(note, sizeof note, "%s\n%s\ndrive=%s %s%s%s%s\n", g->folder, g->id, drive, wua, update, dlc, dlcDir);
+    if (length < 0 || length >= (int) sizeof note) return fail("Can't start this game", "Its launch note is too long");
     if (g->hasDlc) LOG("DLC %s v%s group %s", g->dlcTid, g->dlcVer, g->dlcGroup);
-    fclose(pf);
+
+    // The Stroopwafel plugin keeps it in memory. Without that plugin, or with an older one, it goes through a file
+    int nres = iosPatchSetLaunch(note);
+    remove(PENDING); // one of an older version, or of a launch that didn't happen
+    if (nres != 0) {
+        mkdirs(SD_ROOT "wiiu/usbloader");
+        FILE *pf = fopen(PENDING, "w");
+        if (!pf) return fail("Can't write to the SD card", "pending.txt (errno %d)", errno);
+        int bad = fputs(note, pf) < 0;
+        if (fclose(pf) != 0 || bad) {
+            remove(PENDING);
+            return fail("Can't write to the SD card", "pending.txt (errno %d) - is it full?", errno);
+        }
+    }
+    LOG("launch note: %d bytes, %s", length, nres == 0 ? "in memory" : "in pending.txt");
 
     int ires = sendCodeDir(cacheRel, rpx);
     if (ires != 0) {
+        iosPatchSetLaunch(NULL);
         remove(PENDING);
         return fail("Can't prepare the console for the game", "IOS_Ioctl %d", ires);
     }
@@ -1482,52 +1497,76 @@ static void carouselTouch(int *sel) {
     was = gTouching;
 }
 
-#define VIEW_FILE SD_ROOT "wiiu/usbloader/view.txt"
+// ---------------------------------------------------------------- settings.txt
 
-static int loadView(void) {
-    FILE *f = fopen(VIEW_FILE, "rb");
-    if (!f) return 0;
-    int c = fgetc(f);
-    fclose(f);
-    return c == '1';
+// Lines of name=value: view=covers or list, drive=auto or the chosen partition (usbPartitionToText)
+#define SETTINGS  SD_ROOT "wiiu/usbloader/settings.txt"
+#define OLD_VIEW  SD_ROOT "wiiu/usbloader/view.txt"  // up to v0.11.0: "1" for the cover view
+#define OLD_DRIVE SD_ROOT "wiiu/usbloader/drive.txt" // up to v0.11.0: the partition
+
+static int gCoverView;
+static char gDriveChoice[USB_PARTITION_TEXT]; // empty: automatic
+
+static int saveSettings(void) {
+    mkdirs(SD_ROOT "wiiu/usbloader");
+    FILE *f = fopen(SETTINGS, "wb");
+    int ok  = f && fprintf(f, "view=%s\ndrive=%s\n", gCoverView ? "covers" : "list", gDriveChoice[0] ? gDriveChoice : "auto") > 0;
+    if (f && fclose(f) != 0) ok = 0;
+    if (!ok) LOG("can't write settings.txt (errno %d)", errno);
+    return ok;
+}
+
+static void setDriveChoice(const char *text) {
+    UsbPartition p;
+    snprintf(gDriveChoice, sizeof gDriveChoice, "%s", text);
+    if (!usbPartitionFromText(gDriveChoice, &p)) gDriveChoice[0] = 0; // "auto" too
+}
+
+static void loadSettings(void) {
+    char line[128];
+    FILE *f = fopen(SETTINGS, "rb");
+    if (f) {
+        while (fgets(line, sizeof line, f)) {
+            line[strcspn(line, "\r\n")] = 0;
+            if (strncmp(line, "view=", 5) == 0) gCoverView = strcmp(line + 5, "covers") == 0;
+            if (strncmp(line, "drive=", 6) == 0) setDriveChoice(line + 6);
+        }
+        fclose(f);
+        return;
+    }
+    // The two files used before
+    int old = 0;
+    if ((f = fopen(OLD_VIEW, "rb"))) {
+        gCoverView = fgetc(f) == '1';
+        fclose(f);
+        old = 1;
+    }
+    if ((f = fopen(OLD_DRIVE, "rb"))) {
+        if (fgets(line, sizeof line, f)) {
+            line[strcspn(line, "\r\n")] = 0;
+            setDriveChoice(line);
+        }
+        fclose(f);
+        old = 1;
+    }
+    if (old && saveSettings()) {
+        remove(OLD_VIEW);
+        remove(OLD_DRIVE);
+        LOG("view.txt and drive.txt are now settings.txt: %s, drive %s", gCoverView ? "covers" : "list", gDriveChoice[0] ? gDriveChoice : "auto");
+    }
 }
 
 static void saveView(int carousel) {
-    mkdirs(SD_ROOT "wiiu/usbloader");
-    FILE *f = fopen(VIEW_FILE, "wb");
-    if (!f) return;
-    fputc(carousel ? '1' : '0', f);
-    fclose(f);
+    gCoverView = carousel;
+    saveSettings();
 }
 
 // ---------------------------------------------------------------- choosing the drive
 
-#define DRIVE_FILE SD_ROOT "wiiu/usbloader/drive.txt" // the chosen partition; no file: detected automatically
-
-static char gDriveChoice[USB_PARTITION_TEXT]; // empty: automatic
-
-static void loadDriveChoice(void) {
-    FILE *f = fopen(DRIVE_FILE, "rb");
-    if (!f) return;
-    if (!fgets(gDriveChoice, sizeof gDriveChoice, f)) gDriveChoice[0] = 0;
-    fclose(f);
-    gDriveChoice[strcspn(gDriveChoice, "\r\n")] = 0;
-    UsbPartition p;
-    if (!usbPartitionFromText(gDriveChoice, &p)) gDriveChoice[0] = 0;
-}
-
 static void saveDriveChoice(const UsbPartition *p) { // NULL: automatic
     gDriveChoice[0] = 0;
     if (p) usbPartitionToText(p, gDriveChoice, sizeof gDriveChoice);
-    if (!p) {
-        remove(DRIVE_FILE);
-        return;
-    }
-    mkdirs(SD_ROOT "wiiu/usbloader");
-    FILE *f = fopen(DRIVE_FILE, "wb");
-    if (!f) { LOG("can't write drive.txt (errno %d)", errno); return; }
-    fputs(gDriveChoice, f);
-    fclose(f);
+    saveSettings();
 }
 
 // "Drive 1, partition 2", or only "Drive 1" if it isn't partitioned
@@ -1751,7 +1790,7 @@ int main(int argc, char **argv) {
     checkPlugin();
     MochaUtilsStatus mres = Mocha_InitLibrary();
     gMochaOk              = mres == MOCHA_RESULT_SUCCESS;
-    loadDriveChoice();
+    loadSettings();
     int noDrive = 0; // the drive can't be used: only the drive screen helps
     if (!gMochaOk) {
         fail("Mocha isn't running", "WiiU USB Loader needs Aroma (%s).", Mocha_GetStatusStr(mres));
@@ -1762,7 +1801,7 @@ int main(int argc, char **argv) {
     }
     int sel = 0;
     const int rowH = ROW_H, listY = LIST_Y, rows = ROWS;
-    int carousel = loadView();
+    int carousel = gCoverView;
     setUpCovers();
     Uint32 loadStart = SDL_GetTicks();
     int coversReady = 0;

@@ -69,6 +69,36 @@ static uint32_t stubWord(uint32_t stub) {
     return 0;
 }
 
+int iosPatchOpen(void) {
+    int fd = IOS_Open(USBLDR_WAFEL_DEVICE, (IOSOpenMode) 0);
+    return fd >= 0 ? fd : IOS_Open("/dev/mcp", (IOSOpenMode) 0);
+}
+
+int iosPatchSetLaunch(const char *text) {
+    static uint32_t io[(4 + USBLDR_LAUNCH_MAX + 63) / 64 * 16] __attribute__((aligned(0x40)));
+    size_t n = text ? strlen(text) : 0;
+    if (n > USBLDR_LAUNCH_MAX) return -1;
+    int fd = IOS_Open(USBLDR_WAFEL_DEVICE, (IOSOpenMode) 0); // not Mocha's: it answers 0 to commands it doesn't know
+    if (fd < 0) return fd;
+    io[0] = IPC_USBLDR_SET_LAUNCH;
+    if (n) memcpy(&io[1], text, n);
+    int res = IOS_Ioctl(fd, 100, io, 4 + n, NULL, 0);
+    IOS_Close(fd);
+    return res;
+}
+
+// The version of the Stroopwafel plugin, 0 if it isn't there
+static uint32_t wafelVersion(void) {
+    static uint32_t in[16] __attribute__((aligned(0x40))), out[16] __attribute__((aligned(0x40)));
+    int fd = IOS_Open(USBLDR_WAFEL_DEVICE, (IOSOpenMode) 0);
+    if (fd < 0) return 0;
+    in[0]  = IPC_USBLDR_PATCH_VERSION;
+    out[0] = out[1] = 0;
+    int res = IOS_Ioctl(fd, 100, in, 4, out, 8);
+    IOS_Close(fd);
+    return res == 0 && out[0] == USBLDR_WAFEL_MAGIC ? out[1] : 0xFFFFFFFF;
+}
+
 // The version of our code that answers, 0 if none does
 static uint32_t runningVersion(void) {
     static uint32_t in[16] __attribute__((aligned(0x40))), out[16] __attribute__((aligned(0x40)));
@@ -159,6 +189,15 @@ int iosPatchInstall(char *err, size_t errSize) {
     uint32_t word[IOSPATCH_HOOKS], version = runningVersion(), tail = callTarget(gCall[IOSPATCH_TAIL]), v;
     int32_t res;
 
+    uint32_t wafel = wafelVersion();
+    if (wafel == USBLDR_WAFEL_VERSION) {
+        LOG("using the Stroopwafel plugin, version %lu", (unsigned long) wafel);
+        return 0;
+    }
+    if (wafel) {
+        snprintf(err, errSize, "5usbldr.ipx and this app don't match. Update both.");
+        return -1;
+    }
     if (version && version != IOSPATCH_VERSION) {
         snprintf(err, errSize, "Another version of this app was used. Turn the console off and on.");
         return -1;

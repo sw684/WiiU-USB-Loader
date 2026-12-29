@@ -51,5 +51,23 @@ typedef struct {
     uint32_t orig[IOSPATCH_HOOKS];  // filled in by the installer: what each hook called before
 } IosPatchHeader;
 
+// The same code as a Stroopwafel plugin (5usbldr.ipx) has its own device, which takes the same commands
+#define USBLDR_WAFEL_DEVICE  "/dev/usbldr"
+#define USBLDR_WAFEL_MAGIC   0x55534C57 // "USLW"
+#define USBLDR_WAFEL_VERSION 2
+// Reply to IPC_USBLDR_PATCH_VERSION there: magic, version, size and checksum of the packed Aroma plugin
+#define IPC_USBLDR_GET_AROMA_PLUGIN 0xE3 // then the offset; replies with that part and returns its length
+// The app's note about the game it starts, for the Aroma plugin in the game's process: the text of pending.txt (launchGame).
+// It's kept in memory until it's asked for, once.
+#define IPC_USBLDR_SET_LAUNCH  0xE4 // then the text; without text there's no note anymore
+#define IPC_USBLDR_TAKE_LAUNCH 0xE5 // replies with the text and returns its length, 0 if there's none
+#define USBLDR_LAUNCH_MAX      1024
+
+// Opens the device that takes the commands: the Stroopwafel plugin's if it's there, else Mocha's. < 0: error
+int iosPatchOpen(void);
+
+// Gives the Stroopwafel plugin the note for the Aroma plugin (NULL: takes it back). < 0: it isn't there or is too old
+int iosPatchSetLaunch(const char *text);
+
 // Puts the code into IOSU, unless it's there already. Needs Mocha_InitLibrary. Returns 0, or -1 and the reason in err.
 int iosPatchInstall(char *err, size_t errSize);
