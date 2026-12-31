@@ -119,7 +119,15 @@ There is no emulator path; test on real hardware running Aroma.
 - MK8 logs `Could not load acquired RPL "mvplayer-gui"` on every start. The game doesn't have that file; it's harmless.
 - Saves go to the SD card, not the USB drive, so they stay separate from installed copies of the same game. `Game.saveId` (the title id) names the save folder, so folder and WUA copies share it; `Game.id` (the `[...]` in the folder name) is for the list, shortcuts and cache. The app doesn't move old saves.
 - Games need their own cos.xml memory values; with the homebrew defaults DK Tropical Freeze and MK8 ran out of memory.
-- A scan of 56 games takes about 2.7 seconds; that was judged acceptable (similar to USB Loader GX).
+- Opening every game is slow (0.16 s per WUA), so what was found is kept in `sd:/wiiu/usbloader/games-<serial>.bin`
+  (`game_cache.*`). The folder is always listed; an archive is taken from the file only if its size, dates and place on
+  the drive are the same. Each app version starts a new list, because `Game` is stored as it is (`CACHE_TAG`).
+- For the scan, `archive_tail.*` reads the end of an archive, where its tables are, in one go, and archives are looked up
+  32 at a time (`SCAN_BATCH`), so a hard disk doesn't jump back and forth for every game.
+- The code map takes 128 files and 512 extents (`MAP_MAX_FILES`, `MAP_MAX_EXTENTS`); Mario Party 10 has 94 files.
+- cos.xml's `argstr` can have arguments after the program's name. They're sent along (`gArgs`): Just Dance 4 crashes without.
+- A game that crashes: compare its files with a good copy, and try an installed copy from the Wii U Menu, before changing
+  anything here. The loader doesn't work around broken or renamed game files.
 
 ## Rules
 

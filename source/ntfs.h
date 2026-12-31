@@ -30,6 +30,7 @@ typedef struct {
     uint64_t record;
     uint64_t size;
     bool isDir;
+    uint64_t modified, changed; // as the folder has them, in 100 ns since 1601; changed: anything about the file, also a rename
 } NtfsEntry;
 
 typedef struct {

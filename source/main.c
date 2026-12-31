@@ -8,7 +8,9 @@
 //   3. leave a note in the Stroopwafel plugin (without it: sd:/wiiu/usbloader/pending.txt) for the WiiU USB Loader plugin (content + save redirection)
 //   4. launch Daily Log as the host
 // Needs: Aroma's own Mocha, and WiiUUSBLoader.wps loaded.
+#include "archive_tail.h"
 #include "forwarder_create.h"
+#include "game_cache.h"
 #include "carousel.h"
 #include "aroma_plugin.h"
 #include "ios_patch.h"
@@ -27,6 +29,7 @@
 #include <fat.h>
 #include <mocha/mocha.h>
 #include <padscore/kpad.h>
+#include <png.h>
 #include <sysapp/args.h>
 #include <sysapp/launch.h>
 #include <sysapp/title.h>
@@ -39,6 +42,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,7 +52,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
-#define APP_VERSION "v0.12.1" // keep in step with both plugins and the release tag
+#define APP_VERSION "v0.12.2" // keep in step with both plugins and the release tag
 #define USB_GAMES "usb:/wiiu/games"
 #define USB_WUA   "usb:/wiiu/wua" // where archives went up to v0.9.1: still read
 #define SD_ROOT   "fs:/vol/external01/"
@@ -242,7 +246,7 @@ static void drawFrame(const char *hint) {
 
 // ---------------------------------------------------------------- input (VPAD + Wii Remote/Pro/Classic via KPAD)
 
-enum { BTN_UP = 1, BTN_DOWN = 2, BTN_LEFT = 4, BTN_RIGHT = 8, BTN_A = 16, BTN_B = 32, BTN_PLUS = 64, BTN_MINUS = 1 << 13, BTN_Y = 1 << 12 };
+enum { BTN_UP = 1, BTN_DOWN = 2, BTN_LEFT = 4, BTN_RIGHT = 8, BTN_A = 16, BTN_B = 32, BTN_PLUS = 64, BTN_MINUS = 1 << 13, BTN_Y = 1 << 12, BTN_X = 1 << 14 };
 
 static uint32_t gHeld, gPressed;
 static int gTouching, gTouchX, gTouchY; // GamePad touchscreen, in 1280x720
@@ -268,6 +272,7 @@ static void pollInput(void) {
         if (v.hold & VPAD_BUTTON_B) vpadHeld |= BTN_B;
         if (v.hold & VPAD_BUTTON_PLUS) vpadHeld |= BTN_PLUS;
         if (v.hold & VPAD_BUTTON_Y) vpadHeld |= BTN_Y;
+        if (v.hold & VPAD_BUTTON_X) vpadHeld |= BTN_X;
             if (v.hold & VPAD_BUTTON_MINUS) vpadHeld |= BTN_MINUS;
         if (v.leftStick.x < -0.6f) vpadHeld |= BTN_LEFT;
         if (v.leftStick.x > 0.6f) vpadHeld |= BTN_RIGHT;
@@ -295,6 +300,7 @@ static void pollInput(void) {
             if (h & WPAD_PRO_BUTTON_B) held |= BTN_B;
             if (h & WPAD_PRO_BUTTON_PLUS) held |= BTN_PLUS;
             if (h & WPAD_PRO_BUTTON_Y) held |= BTN_Y;
+            if (h & WPAD_PRO_BUTTON_X) held |= BTN_X;
             if (h & WPAD_PRO_BUTTON_MINUS) held |= BTN_MINUS;
         } else {
             uint32_t h = k.hold;
@@ -306,6 +312,7 @@ static void pollInput(void) {
             if (h & WPAD_BUTTON_B) held |= BTN_B;
             if (h & WPAD_BUTTON_PLUS) held |= BTN_PLUS;
             if (h & WPAD_BUTTON_1) held |= BTN_Y;
+            if (h & WPAD_BUTTON_2) held |= BTN_X;
             if (h & WPAD_BUTTON_MINUS) held |= BTN_MINUS;
             if (k.extensionType == WPAD_EXT_CLASSIC || k.extensionType == WPAD_EXT_MPLUS_CLASSIC) {
                 uint32_t c = k.classic.hold;
@@ -317,6 +324,7 @@ static void pollInput(void) {
                 if (c & WPAD_CLASSIC_BUTTON_B) held |= BTN_B;
                 if (c & WPAD_CLASSIC_BUTTON_PLUS) held |= BTN_PLUS;
                 if (c & WPAD_CLASSIC_BUTTON_Y) held |= BTN_Y;
+                if (c & WPAD_CLASSIC_BUTTON_X) held |= BTN_X;
             if (c & WPAD_CLASSIC_BUTTON_MINUS) held |= BTN_MINUS;
             }
         }
@@ -420,7 +428,7 @@ static int xmlValue(const char *xml, const char *tag, char *out, size_t outSize)
 
 // ---------------------------------------------------------------- TGA icons (meta/iconTex.tga: 128x128, 24/32 bpp)
 
-static SDL_Texture *loadTga(unsigned char *d, size_t size) { // takes ownership of d
+static SDL_Surface *loadTga(unsigned char *d, size_t size) { // takes ownership of d
     if (!d || size < 18) { free(d); return NULL; }
     int idLen = d[0], type = d[2], w = d[12] | d[13] << 8, h = d[14] | d[15] << 8, bpp = d[16], desc = d[17];
     if ((type != 2 && type != 10) || (bpp != 24 && bpp != 32) || w <= 0 || h <= 0 || w > 512 || h > 512) { free(d); return NULL; }
@@ -449,9 +457,62 @@ static SDL_Texture *loadTga(unsigned char *d, size_t size) { // takes ownership 
         }
     }
     free(d);
-    SDL_Texture *t = SDL_CreateTextureFromSurface(gRen, s);
+    return s;
+}
+
+static SDL_Texture *toTexture(SDL_Surface *s) { // takes ownership of s
+    SDL_Texture *t = s ? SDL_CreateTextureFromSurface(gRen, s) : NULL;
     SDL_FreeSurface(s);
     return t;
+}
+
+// ---- icons in the saved games list: PNG, as some have transparent parts
+
+typedef struct { uint8_t *data; size_t size, room; } PngOut;
+
+static void pngWrite(png_structp png, png_bytep data, png_size_t n) {
+    PngOut *o = png_get_io_ptr(png);
+    if (n > o->room - o->size) png_error(png, "full");
+    memcpy(o->data + o->size, data, n);
+    o->size += n;
+}
+
+static void pngFlush(png_structp png) { (void) png; }
+
+// Not libpng's simple function: that one tries every way to pack each line, 20 ms per icon for 6% less
+static void *packIcon(const SDL_Surface *s, size_t *size) { // malloc'd, or NULL
+    PngOut o = {.room = (size_t) s->w * s->h * 5 + 4096};
+    o.data   = malloc(o.room);
+    if (!o.data) return NULL;
+    png_infop info  = NULL;
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (png) info = png_create_info_struct(png);
+    if (!info || setjmp(png_jmpbuf(png))) {
+        png_destroy_write_struct(&png, NULL); // info goes with it
+        free(o.data);
+        return NULL;
+    }
+    png_set_write_fn(png, &o, pngWrite, pngFlush);
+    png_set_filter(png, 0, PNG_FILTER_PAETH);
+    png_set_compression_level(png, 2);
+    png_set_IHDR(png, info, s->w, s->h, 8, PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(png, info);
+    for (int y = 0; y < s->h; y++) png_write_row(png, (png_const_bytep) s->pixels + y * s->pitch);
+    png_write_end(png, NULL);
+    png_destroy_write_struct(&png, &info);
+    *size = o.size;
+    return o.data;
+}
+
+static SDL_Surface *unpackIcon(const void *data, size_t size) {
+    png_image img = {.version = PNG_IMAGE_VERSION};
+    if (!png_image_begin_read_from_memory(&img, data, size)) return NULL;
+    img.format     = PNG_FORMAT_RGBA;
+    SDL_Surface *s = img.width <= 512 && img.height <= 512 ? SDL_CreateRGBSurfaceWithFormat(0, (int) img.width, (int) img.height, 32, SDL_PIXELFORMAT_RGBA32) : NULL;
+    if (s && png_image_finish_read(&img, NULL, s->pixels, s->pitch, NULL)) return s;
+    png_image_free(&img);
+    SDL_FreeSurface(s);
+    return NULL;
 }
 
 // ---------------------------------------------------------------- game list
@@ -535,11 +596,119 @@ static void checkDlc(Game *g, const char *baseTid) {
                            g->dlcGroup, sizeof g->dlcGroup);
 }
 
+// ---- the saved games list
+
+// Opening every archive takes 0.16 s per game, so what was found is kept on the SD card, one file per drive. The folder
+// itself is always read: an archive is only taken from the list if its size, dates and place on the drive are the same.
+// Folder games are read every time (an added update/ doesn't show in the game folder's date on FAT32), but not their icon.
+#define CACHE_TAG "games " APP_VERSION // another version of the app starts afresh
+static GameCache *gSaved;
+static int gFromCache;                               // games taken from the list in this scan
+static OSTime gOpenTime, gInfoTime, gIconTime, gKeepTime; // where the scan's time goes
+
+// ---- progress on the screen while the games are read
+
+static int endsWithWua(const char *n) {
+    size_t l = strlen(n);
+    return l > 4 && strcasecmp(n + l - 4, ".wua") == 0;
+}
+
+static int gToRead, gRead;
+static OSTime gReadStart, gReadShown;
+
+static int isGameEntry(const char *name, int isFolder) { return name[0] != '.' && (isFolder || endsWithWua(name)); }
+
+static int countGames(const char *dir, int foldersToo) {
+    int n  = 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *e;
+    while ((e = readdir(d))) n += isGameEntry(e->d_name, foldersToo && e->d_type == DT_DIR);
+    closedir(d);
+    return n;
+}
+
+static void startProgress(void) {
+    gRead      = 0;
+    gToRead    = countGames(USB_GAMES, 1) + countGames(USB_WUA, 0);
+    gReadStart = gReadShown = OSGetTime();
+}
+
+// Called before each game. Not for a list that's there at once, and at most 10 times a second: a picture takes a while.
+static void showProgress(void) {
+    const OSTime now = OSGetTime();
+    const int done   = gRead++;
+    if (!gToRead || now - gReadStart < OSMillisecondsToTicks(300) || now - gReadShown < OSMillisecondsToTicks(100)) return;
+    gReadShown = now;
+    const int w = 640, h = 18, x = (SCREEN_W - w) / 2, y = SCREEN_H / 2 + 36;
+    const int full = done < gToRead ? w * done / gToRead : w;
+    drawFrame(NULL);
+    drawText(gFont, GREY, SCREEN_W / 2, SCREEN_H / 2 - 20, 1, 0, "Reading the games...");
+    fillRect(x, y, w, h, 45, 50, 60);
+    if (full) fillRect(x, y, full, h, 90, 150, 230);
+    drawText(gFontSmall, GREY, SCREEN_W / 2, y + h + 14, 1, 0, "%d / %d", done < gToRead ? done : gToRead, gToRead);
+    SDL_RenderPresent(gRen);
+}
+
+static void addStat(uint64_t *stamp, const char *name, const struct stat *st) {
+    const uint64_t v[6] = {(uint64_t) st->st_size, (uint64_t) st->st_ino, (uint64_t) st->st_mtim.tv_sec, (uint64_t) st->st_mtim.tv_nsec,
+                           (uint64_t) st->st_ctim.tv_sec, (uint64_t) st->st_ctim.tv_nsec};
+    *stamp = gameStamp(*stamp, name, strlen(name) + 1);
+    *stamp = gameStamp(*stamp, v, sizeof v);
+}
+
+// readdir, with what the listing says about the file: no other reads
+static int nextEntry(DIR *d, char *name, size_t size, struct stat *st) {
+    struct _reent r = {0};
+    char n[1024];
+    memset(st, 0, sizeof *st);
+    if (devoptab_list[d->dirData->device]->dirnext_r(&r, d->dirData, n, st) != 0) return 0;
+    snprintf(name, size, "%s", n);
+    return 1;
+}
+
+// The stamp of an archive: of the file, or of all files in its folder of chunks. 0: none
+static uint64_t archiveStamp(const char *dir, const char *name, const struct stat *st) {
+    uint64_t stamp = gameStamp(GAME_STAMP_START, dir, strlen(dir));
+    addStat(&stamp, name, st);
+    if (!S_ISDIR(st->st_mode)) return stamp;
+    char path[512], n[256];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    DIR *d = opendir(path);
+    if (!d) return 0;
+    struct stat s;
+    while (nextEntry(d, n, sizeof n, &s)) if (n[0] != '.') addStat(&stamp, n, &s);
+    closedir(d);
+    return stamp;
+}
+
+static void keepGame(const Game *g, const char *key, uint64_t stamp, const void *icon, uint32_t iconSize) {
+    Game info = *g;
+    info.icon = NULL;
+    gameCacheKeep(gSaved, key, stamp, &info, sizeof info, icon, iconSize);
+}
+
+// Shows a newly read icon, and saves the game with it. One without an icon is read again next time.
+static void setIcon(Game *g, SDL_Surface *s, const char *key, uint64_t stamp) {
+    const OSTime t0    = OSGetTime();
+    size_t size        = 0;
+    void *packed = s && key && stamp && gSaved ? packIcon(s, &size) : NULL;
+    if (packed) keepGame(g, key, stamp, packed, (uint32_t) size);
+    else LOG("not saved in the games list: %s (icon %s, %s)", g->folder, !s ? "missing" : "read", g->problem[0] ? g->problem : key ? "fine" : "no meta.xml");
+    free(packed);
+    gKeepTime += OSGetTime() - t0;
+    g->icon = toTexture(s);
+}
+
 // ---- games in .wua archives
 
 // An open archive (one at a time).
 static WuaSource gSrc;
 static Wua *gWua;
+static uint8_t *gTailBuf; // only while the games are read
+static ArchiveTail gTail;
+static OSTime gFindTime; // finding and opening the archive files
+static uint32_t gFindReads;
 
 static void closeArchive(void) {
     if (gWua) { wuaClose(gWua); gWua = NULL; }
@@ -553,20 +722,20 @@ static void archivePath(const char *archive, char *out, size_t size) {
     if (stat(out, &st) != 0) snprintf(out, size, USB_WUA "/%s", archive);
 }
 
-static int openArchive(const char *archive, char *err, size_t errSize) {
-    char path[512];
-    closeArchive();
-    archivePath(archive, path, sizeof path);
-    if (wuaSourceOpen(&gSrc, path, err, errSize) != 0) return -1;
+// Reads the tables of the archive whose files are open in gSrc
+static int openTables(char *err, size_t errSize) {
+    if (gTailBuf) archiveTailInit(&gTail, wuaSourceRead, &gSrc, gSrc.total, gTailBuf);
     // The app reads meta files and copies code/: a small block cache is enough; 1 MiB reads for the copy.
-    gWua = wuaOpen(wuaSourceRead, &gSrc, gSrc.total, 4, WUA_RAW_BATCH, err, errSize);
+    gWua = wuaOpen(gTailBuf ? archiveTailRead : wuaSourceRead, gTailBuf ? (void *) &gTail : &gSrc, gSrc.total, 4, WUA_RAW_BATCH, err, errSize);
     if (!gWua) { wuaSourceClose(&gSrc); return -1; }
     return 0;
 }
 
-static int endsWithWua(const char *n) {
-    size_t l = strlen(n);
-    return l > 4 && strcasecmp(n + l - 4, ".wua") == 0;
+static int openArchive(const char *archive, char *err, size_t errSize) {
+    char path[512];
+    closeArchive();
+    archivePath(archive, path, sizeof path);
+    return wuaSourceOpen(&gSrc, path, err, errSize) == 0 ? openTables(err, errSize) : -1;
 }
 
 // "<16 hex digits>_v<version>": a title folder in the archive's root.
@@ -672,45 +841,109 @@ static void readId6(Game *g, const char *xml) {
         snprintf(g->id6, sizeof g->id6, "%.4s%.2s", code + strlen(code) - 4, company + strlen(company) - 2);
 }
 
+// Reads an archive that isn't in the saved list. src: its open files, or count 0 and why not in err
+static void readArchive(Game *g, WuaSource *src, uint64_t stamp, char *err, size_t errSize) {
+    OSTime t0 = OSGetTime();
+    closeArchive();
+    gSrc          = *src;
+    src->count    = 0; // gSrc closes them
+    // Not opened with the others (too many files open at once?): once more, alone
+    const int bad = (gSrc.count ? openTables(err, errSize) : openArchive(g->folder, err, errSize)) != 0;
+    gOpenTime += OSGetTime() - t0;
+    if (bad) {
+        snprintf(g->problem, sizeof g->problem, "can't read: %.100s", err);
+        return;
+    }
+    t0 = OSGetTime();
+    findTitles(g);
+    if (g->wuaBase[0]) {
+        char path[320], v[256];
+        snprintf(path, sizeof path, "%s/meta/iconTex.tga", g->wuaBase); // before meta.xml, as in the archive
+        size_t size        = 0;
+        unsigned char *tga = (unsigned char *) wuaReadAll(gWua, path, 512 * 1024, &size);
+        gIconTime += OSGetTime() - t0;
+        t0 = OSGetTime();
+        snprintf(path, sizeof path, "%s/meta/meta.xml", g->wuaBase);
+        char *xml      = wuaReadAll(gWua, path, 256 * 1024, NULL);
+        const int read = xml != NULL;
+        if (xml && xmlValue(xml, "longname_en", v, sizeof v)) snprintf(g->name, sizeof g->name, "%s", v);
+        if (xml) readId6(g, xml);
+        free(xml);
+        gInfoTime += OSGetTime() - t0;
+        setIcon(g, loadTga(tga, size), read && !g->problem[0] ? g->folder : NULL, stamp); // only what was read completely is saved
+    }
+    closeArchive();
+}
+
+// Where a file is on the drive is kept in one place for all files, far from their data. So a hard disk needn't go back
+// there for every game, this many archives are looked up at a time, and then read.
+#define SCAN_BATCH 32
+typedef struct { int game; uint64_t stamp; } ToRead;
+typedef struct { WuaSource src; char err[128]; } Opened;
+
 static void scanWuas(const char *dir) {
     DIR *d = opendir(dir);
     if (!d) return;
-    gWuaDirectReads = 0; // the scan reads only a few small files: no need to map the chunks' sectors
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (e->d_name[0] == '.' || !endsWithWua(e->d_name)) continue;
+    ToRead *list = NULL;
+    int n = 0, room = 0;
+    char file[256];
+    struct stat st;
+    while (nextEntry(d, file, sizeof file, &st)) {
+        if (!isGameEntry(file, 0)) continue;
         int listed = 0; // the same archive in both folders: only the first is used
-        for (int i = 0; i < gGameCount && !listed; i++) listed = gGames[i].isWua && !strcasecmp(gGames[i].folder, e->d_name);
+        for (int i = 0; i < gGameCount && !listed; i++) listed = gGames[i].isWua && !strcasecmp(gGames[i].folder, file);
         if (listed) continue;
+        if (n == room) {
+            ToRead *more = realloc(list, (room + 64) * sizeof *list);
+            if (!more) break;
+            list = more;
+            room += 64;
+        }
         Game *g = newGame();
         if (!g) break;
-        g->isWua = 1;
-        snprintf(g->folder, sizeof g->folder, "%s", e->d_name);
-        snprintf(g->name, sizeof g->name, "%.*s", (int) strlen(e->d_name) - 4, e->d_name);
-        snprintf(g->id, sizeof g->id, "?");
-
-        char err[128];
-        if (openArchive(g->folder, err, sizeof err) != 0) {
-            snprintf(g->problem, sizeof g->problem, "can't read: %.100s", err);
+        const uint64_t stamp = archiveStamp(dir, file, &st);
+        const void *icon;
+        uint32_t iconSize;
+        const Game *saved = stamp ? gameCacheFind(gSaved, file, stamp, sizeof(Game), &icon, &iconSize) : NULL;
+        SDL_Surface *s    = saved ? unpackIcon(icon, iconSize) : NULL;
+        if (s) {
+            showProgress();
+            *g = *saved;
+            keepGame(g, file, stamp, icon, iconSize);
+            g->icon = toTexture(s);
+            gFromCache++;
             continue;
         }
-        findTitles(g);
-        if (g->wuaBase[0]) {
-            char path[320], v[256];
-            snprintf(path, sizeof path, "%s/meta/meta.xml", g->wuaBase);
-            char *xml = wuaReadAll(gWua, path, 256 * 1024, NULL);
-            if (xml && xmlValue(xml, "longname_en", v, sizeof v)) snprintf(g->name, sizeof g->name, "%s", v);
-            if (xml) readId6(g, xml);
-            free(xml);
-            snprintf(path, sizeof path, "%s/meta/iconTex.tga", g->wuaBase);
-            size_t size        = 0;
-            unsigned char *tga = (unsigned char *) wuaReadAll(gWua, path, 512 * 1024, &size);
-            g->icon            = loadTga(tga, size);
+        g->isWua = 1;
+        snprintf(g->folder, sizeof g->folder, "%s", file);
+        snprintf(g->name, sizeof g->name, "%.*s", (int) strlen(file) - 4, file);
+        snprintf(g->id, sizeof g->id, "?");
+        list[n++] = (ToRead){gGameCount - 1, stamp};
+    }
+    closedir(d);
+
+    Opened *open = n ? calloc(SCAN_BATCH, sizeof *open) : NULL;
+    if (n && !open) for (int i = 0; i < n; i++) snprintf(gGames[list[i].game].problem, sizeof gGames->problem, "can't read: out of memory");
+    gWuaDirectReads = 0; // the scan reads only a few small files: no need to map the chunks' sectors
+    for (int first = 0; open && first < n; first += SCAN_BATCH) {
+        const int count      = n - first < SCAN_BATCH ? n - first : SCAN_BATCH;
+        const OSTime t0      = OSGetTime();
+        const uint32_t reads = gUsbDiscReads;
+        for (int i = 0; i < count; i++) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/%s", dir, gGames[list[first + i].game].folder);
+            wuaSourceOpen(&open[i].src, path, open[i].err, sizeof open[i].err); // on failure count is 0
         }
-        closeArchive();
+        gFindTime += OSGetTime() - t0;
+        gFindReads += gUsbDiscReads - reads;
+        for (int i = 0; i < count; i++) {
+            showProgress();
+            readArchive(&gGames[list[first + i].game], &open[i].src, list[first + i].stamp, open[i].err, sizeof open[i].err);
+        }
     }
     gWuaDirectReads = 1;
-    closedir(d);
+    free(open);
+    free(list);
 }
 
 // ---- games in folders
@@ -723,6 +956,7 @@ static void scanFolders(void) {
     struct dirent *e;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.' || e->d_type != DT_DIR || endsWithWua(e->d_name)) continue; // Game.wua/ holds chunks
+        showProgress();
         Game *g = newGame();
         if (!g) break;
         snprintf(g->folder, sizeof g->folder, "%s", e->d_name);
@@ -758,17 +992,58 @@ static void scanFolders(void) {
         if (!g->problem[0] && isDir(path)) checkDlc(g, tid);
 
         snprintf(path, sizeof path, USB_GAMES "/%s/meta/iconTex.tga", g->folder);
+        struct stat st;
+        uint64_t stamp = 0;
+        if (gSaved && stat(path, &st) == 0) {
+            stamp = GAME_STAMP_START;
+            addStat(&stamp, "", &st);
+        }
+        const void *icon;
+        uint32_t iconSize;
+        char key[260];
+        snprintf(key, sizeof key, "%s/", g->folder); // not to be mistaken for an archive
+        SDL_Surface *s = stamp && gameCacheFind(gSaved, key, stamp, sizeof(Game), &icon, &iconSize) ? unpackIcon(icon, iconSize) : NULL;
+        if (s) {
+            keepGame(g, key, stamp, icon, iconSize); // what was read just now, with the saved icon
+            g->icon = toTexture(s);
+            gFromCache++;
+            continue;
+        }
         size_t tgaSize = 0;
         unsigned char *tga = (unsigned char *) readFile(path, 512 * 1024, &tgaSize);
-        g->icon = loadTga(tga, tgaSize);
+        setIcon(g, loadTga(tga, tgaSize), key, stamp);
     }
     closedir(d);
 }
 
-static void scanGames(void) {
+static unsigned long msOf(OSTime t) { return (unsigned long) OSTicksToMilliseconds(t); }
+
+static void scanGames(const UsbPartition *p, int fresh) { // fresh: don't use the saved list
+    char path[96];
+    snprintf(path, sizeof path, SD_ROOT "wiiu/usbloader/games-%08lX.bin", (unsigned long) p->serial);
+    gFromCache = 0;
+    gFindReads = 0;
+    const uint32_t reads = gUsbDiscReads;
+    gOpenTime = gFindTime = gInfoTime = gIconTime = gKeepTime = 0;
+    OSTime t0 = OSGetTime();
+    gSaved    = gameCacheOpen(path, fresh ? "" : CACHE_TAG);
+    if (fresh) gameCacheSetTag(gSaved, CACHE_TAG);
+    startProgress();
+    const OSTime t1 = OSGetTime();
     scanFolders();
+    const OSTime t2 = OSGetTime();
+    gTailBuf = memalign(0x40, TAIL_MAX);
     scanWuas(USB_GAMES);
     scanWuas(USB_WUA);
+    free(gTailBuf);
+    gTailBuf = NULL;
+    const OSTime t3 = OSGetTime();
+    const int saved = gameCacheSave(gSaved);
+    LOG("scan: %d of %d games from the saved list (%s); list %lu ms, folders %lu ms, archives %lu ms (find %lu with %lu reads, tables %lu, info %lu, icon %lu, pack %lu), save %lu ms (%d), %lu drive reads",
+        gFromCache, gGameCount, fresh ? "not used" : "checked", msOf(t1 - t0), msOf(t2 - t1), msOf(t3 - t2), msOf(gFindTime), (unsigned long) gFindReads, msOf(gOpenTime), msOf(gInfoTime),
+        msOf(gIconTime), msOf(gKeepTime), msOf(OSGetTime() - t3), saved, (unsigned long) (gUsbDiscReads - reads));
+    gameCacheClose(gSaved);
+    gSaved = NULL;
     if (gGameCount > 1) qsort(gGames, gGameCount, sizeof(Game), cmpGames);
     // Different games with the same text in brackets ("[USA]") have had one save folder together. That one can't be
     // given to either of them, so they go on using it
@@ -803,6 +1078,7 @@ static void unmountUsb(void) {
 
 #define COS_UNSET 0xFFFFFFFFu // field not in the game's cos.xml: the host keeps its own value
 static USBLDRCosValues gCos;
+static char gArgs[USBLDR_ARGS_MAX]; // what the game is started with, after its .rpx (cos.xml argstr), or empty
 
 static uint32_t cosHex(const char *xml, const char *tag) {
     char v[32];
@@ -837,7 +1113,7 @@ static void parseCos(const char *xml) {
 static int sendCodeDir(const char *codeDir, const char *rpxName) {
     int fd = iosPatchOpen();
     if (fd < 0) return fd;
-    static uint32_t io[(sizeof(USBLDRCodeDirInfo) + sizeof(USBLDRCosValues) + 4 + 63) / 4] __attribute__((aligned(0x40))); // IOS: 64-byte aligned
+    static uint32_t io[(sizeof(USBLDRCodeDirInfo) + sizeof(USBLDRCosValues) + USBLDR_ARGS_MAX + 4 + 63) / 4] __attribute__((aligned(0x40))); // IOS: 64-byte aligned
     memset(io, 0, sizeof io);
     io[0]                   = IPC_CUSTOM_USBLDR_SET_CODE_DIR;
     USBLDRCodeDirInfo *info = (USBLDRCodeDirInfo *) &io[1];
@@ -847,6 +1123,10 @@ static int sendCodeDir(const char *codeDir, const char *rpxName) {
     if (gCos.magic == USBLDR_COS_MAGIC && gCos.max_size != COS_UNSET) {
         memcpy((uint8_t *) info + sizeof(USBLDRCodeDirInfo), &gCos, sizeof gCos);
         len += sizeof gCos;
+    }
+    if (gArgs[0]) { // always after the place of the cos.xml values
+        memcpy((uint8_t *) info + sizeof(USBLDRCodeDirInfo) + sizeof gCos, gArgs, strlen(gArgs) + 1);
+        len = 4 + sizeof(USBLDRCodeDirInfo) + sizeof gCos + strlen(gArgs) + 1;
     }
     int res = IOS_Ioctl(fd, 100, io, len, io, 4);
     IOS_Close(fd);
@@ -941,7 +1221,7 @@ static uint32_t fnv(uint32_t h, const uint8_t *p, size_t n) {
 // Sends the IOSU part (ios/patch.c) the place of every .rpx and .rpl on the USB drive (USBLDRMapHeader). It reads parts of each file
 // through that map while the drive is mounted here, like it will while the plugin has it mounted, and its checksums
 // must match what libfat reads. Returns 0 if the code can be read from the drive; otherwise it has to be copied.
-#define MAP_MAX_FILES   64
+#define MAP_MAX_FILES   128 // Mario Party 10 has 94. With all extents the map must stay under the 16 KiB mapSet takes
 #define MAP_MAX_EXTENTS 512
 static int sendCodeMap(const CodeList *l) {
     static struct {
@@ -1146,17 +1426,20 @@ static int prepareCode(const Game *g, char *rpx, size_t rpxSize, char *cacheRel,
     int removedUsb = rmTree(USB_CACHE);
     LOG("cache: removed %d old files from the SD card, %d from the USB drive", removed, removedUsb);
 
-    // cos.xml <argstr> names the main .rpx; fall back to the only/first .rpx in code/.
+    // cos.xml <argstr> names the main .rpx, and may have arguments after it; fall back to the only/first .rpx in code/.
     // Its memory values go to the IOSU part with the code dir.
     rpx[0] = 0;
     memset(&gCos, 0, sizeof gCos);
+    gArgs[0] = 0;
     char *cos = readCodeFile(g, "cos.xml", 256 * 1024);
     if (cos) {
         parseCos(cos);
-        char arg[256];
+        static char arg[4096];
         if (xmlValue(cos, "argstr", arg, sizeof arg)) {
             char *sp = strchr(arg, ' ');
-            if (sp) *sp = 0;
+            if (sp) *sp++ = 0;
+            if (sp && strlen(sp) < sizeof gArgs) strcpy(gArgs, sp);
+            if (sp) LOG("cos.xml arguments: %.200s%s", sp, gArgs[0] ? "" : " (too long, left out)");
             snprintf(rpx, rpxSize, "%s", arg);
         }
         free(cos);
@@ -1597,8 +1880,9 @@ static void clearGames(void) {
     gGameCount = 0;
 }
 
-// Mounts the chosen (or detected) partition and lists its games. search: look for connected drives first.
-static int openDrive(int search) {
+// Mounts the chosen (or detected) partition and lists its games. search: look for connected drives first. fresh: read every
+// game again instead of using the saved list.
+static int openDrive(int search, int fresh) {
     OSTime t0 = OSGetTime();
     clearGames();
     unmountUsb();
@@ -1618,14 +1902,14 @@ static int openDrive(int search) {
         i = usbAutoPartition(gDrives, gDriveCount);
         if (i < 0) return fail("Can't read the USB drive", "It must be formatted FAT32 or NTFS, with an MBR partition table.");
     }
-    if (!usbMountPartition("usb", &gDrives[i], 8)) // 256 KB cache: the app only lists folders
+    if (!usbMountPartition("usb", &gDrives[i], 64)) // 2 MB cache: room for the lists of where files are
         return fail("Can't read the USB drive", "It must be formatted FAT32 or NTFS, with an MBR partition table.");
     gUsbMounted = 1;
     gDrive      = i;
     if (gDrives[i].label[0]) snprintf(gDriveName, sizeof gDriveName, "%s", gDrives[i].label);
     else driveNumber(&gDrives[i], gDriveName, sizeof gDriveName);
     t0 = OSGetTime();
-    scanGames();
+    scanGames(&gDrives[i], fresh);
     LOG("%d games found in %lu ms on %s partition %d (%s, %lu-byte sectors), plugin loaded: %d", gGameCount,
         (unsigned long) OSTicksToMilliseconds(OSGetTime() - t0), gDrives[i].device, gDrives[i].number,
         gDriveChoice[0] ? "chosen" : "automatic", (unsigned long) gDrives[i].sectorSize, gPluginLoaded);
@@ -1641,7 +1925,7 @@ static void setUpCovers(void) {
 enum { DRIVE_Y = 104, DRIVE_H = 92, DRIVE_ROWS = 6 }; // the drive screen's layout
 
 static void drawDrives(int row, int top) { // row 0 is automatic, then the partitions
-    drawFrame("{DPAD} Choose    {A} Use    {Y} Search again    {B} Back    {HOME} Exit");
+    drawFrame("{DPAD} Choose    {A} Use    {Y} Search again    {X} Reread all    {B} Back    {HOME} Exit");
     drawText(gFont, WHITE, SCREEN_W / 2, 22, 1, 0, "USB drives");
     for (int i = top; i <= gDriveCount && i < top + DRIVE_ROWS; i++) {
         const int y     = DRIVE_Y + (i - top) * DRIVE_H;
@@ -1810,7 +2094,7 @@ int main(int argc, char **argv) {
     if (!gMochaOk) {
         fail("Mocha isn't running", "WiiU USB Loader needs Aroma (%s).", Mocha_GetStatusStr(mres));
         screen = SCREEN_ERROR;
-    } else if (openDrive(1) != 0) {
+    } else if (openDrive(1, 0) != 0) {
         noDrive = 1;
         screen  = SCREEN_ERROR;
     }
@@ -1878,15 +2162,16 @@ int main(int argc, char **argv) {
             if (gPressed & BTN_DOWN) driveRow = (driveRow + 1) % (gDriveCount + 1);
             if (driveTop > driveRow) driveTop = driveRow;
             if (driveTop < driveRow - DRIVE_ROWS + 1) driveTop = driveRow - DRIVE_ROWS + 1;
-            const int search = (gPressed & BTN_Y) != 0;
+            const int fresh  = (gPressed & BTN_X) != 0;
+            const int search = fresh || (gPressed & BTN_Y);
             const int use    = !search && (gPressed & BTN_A) && (!driveRow || usbUsable(&gDrives[driveRow - 1]));
             if (search || use) {
                 drawFrame(NULL);
-                drawText(gFont, GREY, SCREEN_W / 2, SCREEN_H / 2 - 20, 1, 0, search ? "Searching for USB drives..." : "Reading the USB drive...");
+                drawText(gFont, GREY, SCREEN_W / 2, SCREEN_H / 2 - 20, 1, 0, fresh ? "Reading all games again..." : search ? "Searching for USB drives..." : "Reading the USB drive...");
                 SDL_RenderPresent(gRen);
                 if (use && gUsbMounted && gDrives[gDrive].fs == USB_FS_FAT) rmTree(USB_CACHE); // a WUA's unpacked code: the next launch only empties the new drive's
                 if (use) saveDriveChoice(driveRow ? &gDrives[driveRow - 1] : NULL);
-                noDrive = openDrive(search) != 0;
+                noDrive = openDrive(search, fresh) != 0;
                 setUpCovers();
                 sel         = 0;
                 gScroll     = gScrollSpeed = 0;

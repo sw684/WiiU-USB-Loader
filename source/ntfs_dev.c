@@ -35,6 +35,12 @@ static const char *inside(const char *path) {
     return c ? c + 1 : path;
 }
 
+static struct timespec toTime(uint64_t t) { // from 100 ns since 1601
+    const uint64_t epoch = 116444736000000000ull;
+    t = t > epoch ? t - epoch : 0;
+    return (struct timespec){(time_t) (t / 10000000), (long) (t % 10000000 * 100)};
+}
+
 static void fillStat(const Mount *m, const NtfsEntry *e, struct stat *st) {
     memset(st, 0, sizeof *st);
     st->st_ino     = (ino_t) e->record;
@@ -43,6 +49,8 @@ static void fillStat(const Mount *m, const NtfsEntry *e, struct stat *st) {
     st->st_size    = (off_t) e->size;
     st->st_blksize = ntfsClusterSize(m->v);
     st->st_blocks  = (e->size + 511) / 512;
+    st->st_mtim    = toTime(e->modified);
+    st->st_ctim    = toTime(e->changed);
 }
 
 static int bad(struct _reent *r, int e) { r->_errno = e; return -1; }
@@ -97,7 +105,7 @@ static off_t devSeek(struct _reent *r, void *fd, off_t pos, int dir) {
 static int devFstat(struct _reent *r, void *fd, struct stat *st) {
     (void) r;
     const File *f = fd;
-    fillStat(f->m, &(NtfsEntry){f->record, f->data.size, false}, st);
+    fillStat(f->m, &(NtfsEntry){f->record, f->data.size, false, 0, 0}, st);
     return 0;
 }
 

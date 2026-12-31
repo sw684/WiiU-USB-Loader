@@ -133,6 +133,7 @@ Everything the loader makes is in `sd:/wiiu/usbloader/`, except shortcuts:
 | `saves/` | your saves: **back these up** |
 | `art/` | [cover art](#cover-art), downloaded again if you delete it |
 | `settings.txt` | list or cover view, and the chosen USB drive; made when you change one of them |
+| `games-<number>.bin` | the saved games list, one per USB drive; made again if you delete it |
 | `cache/` | a game's code, only if it can't be read from the USB drive; emptied on the next launch |
 | `pending.txt` | the game to start; not used with Stroopwafel, and deleted when the game starts |
 
@@ -143,7 +144,7 @@ remembered, also if you move the drive to another USB port. If that drive isn't 
 using another one.
 
 **Automatic** (the default) uses the first FAT32 or NTFS partition that has a `wiiu/games` folder. Partitions in other formats
-are listed but can't be used. Press **Y** there to search again after connecting a drive.
+are listed but can't be used. Press **Y** there to search again after connecting a drive, or **X** to read every game again instead of using the saved list.
 
 The Wii U Menu doesn't like two USB drives being connected at once. Either connect the second one while the app is open
 and unplug it before you go back to the menu, or swap drives and leave the setting on **Automatic**. Never unplug a drive

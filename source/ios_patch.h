@@ -23,6 +23,9 @@ typedef struct __attribute((packed)) {
     uint32_t default_stack_size[3], default_redzone_size[3], exception_stack_size[3];
     uint32_t sdk_version; // app.xml <sdk_version> (decimal)
 } USBLDRCosValues;
+// Sent after USBLDRCosValues (which has no magic if there are none): the rest of cos.xml's argstr, after the .rpx, as text.
+// Some games need it: Just Dance 4 only loads its game logic with "JD4.BF /cpp /binload/fe". An older plugin ignores it.
+#define USBLDR_ARGS_MAX 1024
 
 // Sent before USBLDRCodeDirInfo: where the code files lie on the USB drive, so they are read from there and nothing is
 // copied to the SD card. Reply: USBLDR_MAP_MAGIC, then a checksum per file.

@@ -469,6 +469,8 @@ static void fromKey(const uint8_t *e, NtfsEntry *out) {
     out->record = r64(e) & 0xFFFFFFFFFFFF;
     out->isDir  = (r32(e + 16 + 56) & 0x10000000) != 0;
     out->size   = out->isDir ? 0 : r64(e + 16 + 48);
+    out->modified = r64(e + 16 + 16);
+    out->changed  = r64(e + 16 + 24);
 }
 
 static int findIn(NtfsVolume *v, uint64_t record, const uint16_t *name, int len, NtfsEntry *out) {
@@ -499,7 +501,7 @@ static int findIn(NtfsVolume *v, uint64_t record, const uint16_t *name, int len,
 }
 
 int ntfsFind(NtfsVolume *v, const char *path, NtfsEntry *out) {
-    *out = (NtfsEntry){5, 0, true}; // record 5: the root
+    *out = (NtfsEntry){5, 0, true, 0, 0}; // record 5: the root
     while (*path) {
         const size_t n = strcspn(path, "/");
         if (n && !(n == 1 && path[0] == '.')) {

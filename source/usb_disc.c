@@ -76,11 +76,15 @@ static bool usb_shutdown(void) {
     return true;
 }
 
+uint32_t gUsbDiscReads;
+
 static bool usb_readSectors(uint32_t sector, uint32_t numSectors, void *buffer) {
+    gUsbDiscReads++;
     return usb_isInserted() && FSAEx_RawReadEx(sFsa, buffer, sSectorSize, numSectors, sector, sDev) >= 0;
 }
 
 bool usbDiscRead(uint64_t sector, uint32_t count, void *buf) {
+    gUsbDiscReads++;
     return usb_isInserted() && FSAEx_RawReadEx(sFsa, buf, sSectorSize, count, sector, sDev) >= 0;
 }
 
