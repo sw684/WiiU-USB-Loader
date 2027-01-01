@@ -55,9 +55,15 @@ time (see "Code in IOSU"). It still works with the fork installed: then it uses 
 ## Code layout
 
 - `source/main.c`: UI (SDL2), game scan, code map and cache, cos.xml parsing, Mocha IPC, launch.
-- `source/carousel.*`: the cover view. Four threads fetch GameTDB art (it limits the speed of each connection, not the
+- `source/search.*`: matches names with what was typed (no SDL, so it can be tested on a PC). The search screen itself is in `main.c`.
+- `source/carousel.*`: the cover view. Three threads load art from the SD card, four others fetch GameTDB art (it limits the speed of each connection, not the
   total) into `sd:/wiiu/usbloader/art/covers/` and `discs/`. JPGs are kept as they are and decoded at reduced size by
   libjpeg each time (`decodeJpg`). `main.c` has the touch code.
+  *Download cover art* in the settings gets everything missing (`carouselDownload`, six threads, its own job list). GameTDB has a small
+  `cover/` image wherever it has any, so that one is asked for first (HEAD): one request per place instead of five. Don't use
+  `CURLOPT_FAILONERROR`: it closes the connection on every 404.
+  The names in both folders are read once (`onCard`), as looking up a file on the SD card searches the whole folder. While scrolling,
+  `claim` starts with the covers that come up by the time they are loaded, and covers already passed are dropped.
 - The chosen partition is in `sd:/wiiu/usbloader/settings.txt` (`drive=`, `auto`: automatic; `view=` is `covers` or `list`). It's recognized by serial number, start
   and size, not by port. A chosen drive that's missing is an error: never fall back to another one.
 - `source/forwarder_create.*`, `source/wuhb.*`, `forwarder/`: Wii U Menu shortcuts, small `.wuhb` files that start the title from `5usbldr.ipx` if it exists, else the `.wuhb` on the SD card,

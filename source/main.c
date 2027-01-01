@@ -12,6 +12,7 @@
 #include "forwarder_create.h"
 #include "game_cache.h"
 #include "carousel.h"
+#include "search.h"
 #include "aroma_plugin.h"
 #include "ios_patch.h"
 #include "ntfs_dev.h"
@@ -30,6 +31,7 @@
 #include <mocha/mocha.h>
 #include <padscore/kpad.h>
 #include <png.h>
+#include <sndcore2/core.h>
 #include <sysapp/args.h>
 #include <sysapp/launch.h>
 #include <sysapp/title.h>
@@ -52,7 +54,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
-#define APP_VERSION "v0.12.2" // keep in step with both plugins and the release tag
+#define APP_VERSION "v0.12.3" // keep in step with both plugins and the release tag
 #define USB_GAMES "usb:/wiiu/games"
 #define USB_WUA   "usb:/wiiu/wua" // where archives went up to v0.9.1: still read
 #define SD_ROOT   "fs:/vol/external01/"
@@ -1919,13 +1921,13 @@ static int openDrive(int search, int fresh) {
 
 static void setUpCovers(void) {
     carouselInit(gGameCount);
-    for (int i = 0; i < gGameCount; i++) carouselSetGame(i, gGames[i].id6, gGames[i].icon, gGames[i].isWua);
+    for (int i = 0; i < gGameCount; i++) carouselSetGame(i, gGames[i].id6, gGames[i].icon);
 }
 
 enum { DRIVE_Y = 104, DRIVE_H = 92, DRIVE_ROWS = 6 }; // the drive screen's layout
 
 static void drawDrives(int row, int top) { // row 0 is automatic, then the partitions
-    drawFrame("{DPAD} Choose    {A} Use    {Y} Search again    {X} Reread all    {B} Back    {HOME} Exit");
+    drawFrame("{DPAD} Choose    {A} Use    {Y} Search again    {B} Back    {HOME} Exit");
     drawText(gFont, WHITE, SCREEN_W / 2, 22, 1, 0, "USB drives");
     for (int i = top; i <= gDriveCount && i < top + DRIVE_ROWS; i++) {
         const int y     = DRIVE_Y + (i - top) * DRIVE_H;
@@ -1953,6 +1955,262 @@ static void drawDrives(int row, int top) { // row 0 is automatic, then the parti
                  !usable ? "  -  can't be used, it must be FAT32 or NTFS" : p->hasGames ? "  -  has a wiiu/games folder" : "");
     }
     if (gDriveCount + 1 > DRIVE_ROWS) drawText(gFontSmall, GREY, SCREEN_W - 50, DRIVE_Y + 6, 2, 0, "%d / %d", row + 1, gDriveCount + 1);
+}
+
+// ---------------------------------------------------------------- settings
+
+enum { MENU_DRIVE, MENU_SEARCH, MENU_REREAD, MENU_ART, MENU_ROWS }; // laid out like the drive screen
+
+static void drawMenu(int row) {
+    static const char *const title[MENU_ROWS] = {"USB drive", "Search for USB drives", "Read all games again", "Download cover art"};
+    drawFrame("{DPAD} Choose    {A} Select    {B} Back    {HOME} Exit");
+    drawText(gFont, WHITE, SCREEN_W / 2, 22, 1, 0, "Settings");
+    for (int i = 0; i < MENU_ROWS; i++) {
+        const int y = DRIVE_Y + i * DRIVE_H;
+        if (i == row) fillRect(30, y, SCREEN_W - 60, DRIVE_H - 8, 45, 70, 115);
+        drawText(gFont, i == MENU_ART && !gGameCount ? DIM : WHITE, 60, y + 6, 0, 0, "%s", title[i]);
+        if (i == MENU_DRIVE)
+            drawText(gFontSmall, GREY, 60, y + 48, 0, 1160, "%s  -  now: %s", gDriveChoice[0] ? "Chosen by you" : "Automatic", gDrive >= 0 ? gDriveName : "none");
+        else if (i == MENU_SEARCH)
+            drawText(gFontSmall, GREY, 60, y + 48, 0, 1160, "After connecting or swapping a drive  -  %d partition%s found, %d games", gDriveCount, gDriveCount == 1 ? "" : "s", gGameCount);
+        else
+            drawText(gFontSmall, GREY, 60, y + 48, 0, 1160, "%s", i == MENU_REREAD ? "Doesn't use the saved games list. Takes longer." : "Box and disc art for all games, saved on the SD card");
+    }
+}
+
+// ---------------------------------------------------------------- searching for a game
+
+enum { FIND_Y = 92, FOUND_Y = 150, FOUND_H = 46, FOUND_ROWS = 5, KEYS_X = 60, KEYS_Y = 388, KEY_W = 116, KEY_H = 68 };
+static const char *const gKeys[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL<", "ZXCVBNM___"}; // <: delete, _: space
+
+static char gTyped[32];
+static int *gFound, gFoundCount;
+static int gFoundRow;                // the selected result (-1: on the keyboard)
+static float gFoundScroll, gFoundSpeed; // pixels, pixels per frame
+static int gFoundFree;               // last moved by touch: don't follow the selection
+static int gFoundTap = -1;           // the result under the finger
+static int gKeyRow = 1, gKeyCol = 0; // on the keyboard
+
+static void findGames(void) {
+    gFoundCount  = gFoundFree = 0;
+    gFoundRow    = gFoundTap = -1;
+    gFoundScroll = gFoundSpeed = 0;
+    if (!gFound) gFound = malloc(sizeof *gFound * (gGameCount + 1));
+    char *rank = malloc(gGameCount + 1);
+    if (!gFound || !rank) { free(rank); return; }
+    char typed[sizeof gTyped], name[256];
+    searchPlain(gTyped, typed, sizeof typed);
+    for (int i = 0; i < gGameCount; i++) {
+        searchPlain(gGames[i].name, name, sizeof name);
+        rank[i] = searchRank(name, typed);
+    }
+    for (int k = 0; k <= 2; k++) // the best matches first, each kind in the order of the list
+        for (int i = 0; i < gGameCount; i++)
+            if (rank[i] == k) gFound[gFoundCount++] = i;
+    free(rank);
+}
+
+static void searchOpen(void) {
+    free(gFound); // the list of games may be another one now
+    gFound    = NULL;
+    gTyped[0] = 0;
+    gKeyRow   = 1;
+    gKeyCol   = 0;
+    findGames();
+}
+
+static void typeKey(char key) {
+    size_t n = strlen(gTyped);
+    if (key == '<') {
+        if (!n) return;
+        gTyped[n - 1] = 0;
+    } else {
+        if (key == '_') key = ' ';
+        if (n + 1 >= sizeof gTyped || (key == ' ' && (!n || gTyped[n - 1] == ' '))) return;
+        gTyped[n]     = key;
+        gTyped[n + 1] = 0;
+    }
+    findGames();
+}
+
+// Typing by touch, and the results: tap one to choose it, swipe to scroll. Returns the number of the chosen game, or -1.
+static int searchTouch(void) {
+    static int was, startY, dragged, mine; // mine: the finger came down on the results
+    static float from;
+    const float last = gFoundCount > FOUND_ROWS ? (gFoundCount - FOUND_ROWS) * FOUND_H : 0;
+    int chosen = -1;
+    if (gTouching && !was) {
+        mine    = gTouchY >= FOUND_Y && gTouchY < FOUND_Y + FOUND_ROWS * FOUND_H;
+        dragged = 0;
+        startY  = gTouchY;
+        if (mine) {
+            const int i = (int) ((gTouchY - FOUND_Y + gFoundScroll) / FOUND_H);
+            gFoundTap   = i < gFoundCount && fabsf(gFoundSpeed) < 2 ? i : -1; // while it glides, a touch only stops it
+            gFoundSpeed = 0;
+        } else if (gTouchY >= KEYS_Y && gTouchY < KEYS_Y + 4 * KEY_H && gTouchX >= KEYS_X && gTouchX < KEYS_X + 10 * KEY_W) {
+            gKeyRow   = (gTouchY - KEYS_Y) / KEY_H;
+            gKeyCol   = (gTouchX - KEYS_X) / KEY_W;
+            gFoundRow = -1;
+            typeKey(gKeys[gKeyRow][gKeyCol]);
+        }
+    } else if (gTouching && mine) {
+        if (!dragged && abs(gTouchY - startY) > 12) {
+            dragged    = 1;
+            gFoundFree = 1;
+            gFoundTap  = -1;
+            from       = gFoundScroll + gTouchY; // from here on, so the list doesn't jump
+        }
+        if (dragged) {
+            float want = from - gTouchY, before = gFoundScroll;
+            if (want < 0) { want = 0; from = gTouchY; } // at an end: turning back moves it at once
+            if (want > last) { want = last; from = last + gTouchY; }
+            gFoundScroll += (want - gFoundScroll) * 0.6f;
+            gFoundSpeed = gFoundSpeed * 0.6f + (gFoundScroll - before) * 0.4f;
+        }
+    } else if (!gTouching) {
+        // a tap counts once the finger is off, or the list of games would take it for a tap too
+        if (was && gFoundTap >= 0) chosen = gFound[gFoundTap];
+        gFoundTap = -1;
+        if (gFoundFree) {
+            gFoundScroll += gFoundSpeed;
+            gFoundSpeed *= 0.95f;
+            if (fabsf(gFoundSpeed) < 0.3f) gFoundSpeed = 0;
+            if (gFoundScroll < 0) gFoundScroll = gFoundSpeed = 0;
+            if (gFoundScroll > last) { gFoundScroll = last; gFoundSpeed = 0; }
+        }
+    }
+    was = gTouching;
+    return chosen;
+}
+
+// Returns the number of the chosen game, -1 for none yet, -2 to go back.
+static int searchInput(void) {
+    const int chosen = searchTouch();
+    if (chosen >= 0) return chosen;
+    if (gTouching) return -1; // no buttons meanwhile
+
+    if (gPressed & BTN_B) return -2;
+    if ((gPressed & BTN_X) && gFoundCount && gFoundRow < 0) return gFound[0];
+    if (gPressed & BTN_Y) { typeKey('<'); return -1; }
+    if (gFoundFree && gFoundRow >= 0 && (gPressed & (BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT | BTN_A))) {
+        // after scrolling by touch: if the selection is out of sight, take the nearest one on the screen first
+        const int first = (int) ceilf(gFoundScroll / FOUND_H - 0.5f), end = first + FOUND_ROWS - 1;
+        const int out   = gFoundRow < first || gFoundRow > end;
+        gFoundFree      = 0;
+        if (out) { gFoundRow = gFoundRow < first ? first : end; return -1; }
+    }
+    if (gFoundRow >= 0) {
+        if (gPressed & BTN_A) return gFound[gFoundRow];
+        if (gPressed & BTN_UP) gFoundRow--; // from the first one to the keyboard's last row
+        if (gFoundRow < 0) gKeyRow = 3;
+        else if ((gPressed & BTN_DOWN) && ++gFoundRow >= gFoundCount) { gFoundRow = -1; gKeyRow = 0; }
+        if (gPressed & BTN_LEFT) gFoundRow = gFoundRow > FOUND_ROWS ? gFoundRow - FOUND_ROWS : 0;
+        if (gPressed & BTN_RIGHT) gFoundRow = gFoundRow + FOUND_ROWS < gFoundCount ? gFoundRow + FOUND_ROWS : gFoundCount - 1;
+        if (gFoundRow >= 0 && !gFoundFree) { // glide to it
+            float want = gFoundScroll, y = gFoundRow * FOUND_H;
+            if (want > y) want = y;
+            if (want < y - (FOUND_ROWS - 1) * FOUND_H) want = y - (FOUND_ROWS - 1) * FOUND_H;
+            gFoundScroll += (want - gFoundScroll) * 0.3f;
+            if (fabsf(want - gFoundScroll) < 0.5f) gFoundScroll = want;
+        }
+        return -1;
+    }
+    if (gPressed & BTN_A) { typeKey(gKeys[gKeyRow][gKeyCol]); return -1; }
+    const int space = gKeyRow == 3 && gKeyCol >= 7; // one wide key
+    if (gPressed & BTN_LEFT) gKeyCol = space ? 6 : (gKeyCol + 9) % 10;
+    if (gPressed & BTN_RIGHT) gKeyCol = space ? 0 : (gKeyCol + 1) % 10;
+    if (gPressed & (BTN_UP | BTN_DOWN)) {
+        gKeyRow += gPressed & BTN_UP ? -1 : 1;
+        if (gKeyRow < 0 || gKeyRow > 3) { // off the keyboard: to the best match
+            if (gFoundCount) gFoundRow = gFoundFree = 0;
+            gKeyRow = (gKeyRow + 4) % 4;
+        }
+    }
+    return -1;
+}
+
+static void drawSearch(void) {
+    drawFrame(gFoundRow >= 0 ? "{DPAD} Choose    {A} Go to game    {Y} Delete    {B} Back    {HOME} Exit"
+              : gFoundCount  ? "{DPAD} Choose    {A} Type    {Y} Delete    {X} Go to first result    {B} Back    {HOME} Exit"
+                             : "{DPAD} Choose    {A} Type    {Y} Delete    {B} Back    {HOME} Exit");
+    fillRect(KEYS_X, FIND_Y, 10 * KEY_W - 8, 48, 30, 38, 52);
+    if (gTyped[0]) drawText(gFont, WHITE, KEYS_X + 16, FIND_Y + 5, 0, 800, "%s_", gTyped);
+    else drawText(gFont, DIM, KEYS_X + 16, FIND_Y + 5, 0, 0, "Search for a game");
+    if (gFoundCount) drawText(gFontSmall, GREY, KEYS_X + 10 * KEY_W - 24, FIND_Y + 10, 2, 0, "%d found", gFoundCount);
+    else if (gTyped[0]) drawText(gFont, GREY, SCREEN_W / 2, FOUND_Y + 80, 1, 0, "No games found");
+    SDL_Rect area = {0, FOUND_Y, SCREEN_W, FOUND_ROWS * FOUND_H};
+    SDL_RenderSetClipRect(gRen, &area);
+    for (int i = (int) (gFoundScroll / FOUND_H); i < gFoundCount && i * FOUND_H < gFoundScroll + FOUND_ROWS * FOUND_H; i++) {
+        const Game *g = &gGames[gFound[i]];
+        const int y   = FOUND_Y + i * FOUND_H - (int) lroundf(gFoundScroll);
+        if (i == (gFoundTap >= 0 ? gFoundTap : gFoundRow)) fillRect(KEYS_X, y, 10 * KEY_W - 8, FOUND_H - 4, 45, 70, 115);
+        if (g->icon) {
+            SDL_Rect d = {KEYS_X + 6, y + 3, 36, 36};
+            SDL_RenderCopy(gRen, g->icon, NULL, &d);
+        }
+        drawText(gFontSmall, g->problem[0] ? DIM : WHITE, KEYS_X + 58, y + 6, 0, 940, "%s", g->name);
+        drawText(gFontSmall, DIM, KEYS_X + 10 * KEY_W - 24, y + 6, 2, 0, "%s", g->isWua ? "WUA" : "Folder");
+    }
+    SDL_RenderSetClipRect(gRen, NULL);
+    if (gFoundCount > FOUND_ROWS) { // where in the results this is
+        const int track = FOUND_ROWS * FOUND_H - 4;
+        int bar = track * FOUND_ROWS / gFoundCount;
+        if (bar < 24) bar = 24;
+        fillRect(SCREEN_W - 40, FOUND_Y, 6, track, 30, 38, 52);
+        fillRect(SCREEN_W - 40, FOUND_Y + (int) ((track - bar) * gFoundScroll / ((gFoundCount - FOUND_ROWS) * FOUND_H)), 6, bar, 95, 110, 135);
+    }
+    for (int row = 0; row < 4; row++)
+        for (int col = 0; col < 10; col++) {
+            const char key = gKeys[row][col];
+            const int wide = key == '_', on = gFoundRow < 0 && row == gKeyRow && (col == gKeyCol || (wide && gKeyCol >= 7));
+            const int x = KEYS_X + col * KEY_W, y = KEYS_Y + row * KEY_H, w = (wide ? 3 : 1) * KEY_W - 8;
+            if (on) fillRect(x, y, w, KEY_H - 8, 60, 105, 180);
+            else fillRect(x, y, w, KEY_H - 8, 38, 47, 64);
+            if (wide || key == '<') drawText(gFontSmall, WHITE, x + w / 2, y + 15, 1, 0, "%s", wide ? "Space" : "Delete");
+            else drawText(gFont, WHITE, x + w / 2, y + 10, 1, 0, "%c", key);
+            if (wide) break;
+        }
+}
+
+// ---------------------------------------------------------------- downloading all cover art
+
+static ArtCount gArt;
+static int gArtBusy, gArtEnded; // downloading; shows the result
+static ArtProgress gArtNow;
+
+static void drawArt(void) {
+    const int mid = SCREEN_W / 2, w = 800, x = (SCREEN_W - w) / 2;
+    if (!gArtBusy && !gArtEnded) {
+        const int covers = gArt.games - gArt.have[0] - gArt.none[0], discs = gArt.games - gArt.have[1] - gArt.none[1];
+        drawFrame(covers + discs ? "{A} Download    {X} Also search again for art not found before    {B} Back    {HOME} Exit"
+                                 : "{X} Search again for art not found before    {B} Back    {HOME} Exit");
+        drawText(gFont, WHITE, mid, 130, 1, 0, "Download cover art");
+        drawText(gFontSmall, GREY, mid, 180, 1, 0, "From GameTDB to the SD card, for all games on this drive");
+        for (int i = 0; i < 2; i++) {
+            const int y = 270 + i * 110;
+            drawText(gFont, WHITE, x, y, 0, 0, i ? "Discs" : "Covers");
+            drawText(gFont, WHITE, x + w, y, 2, 0, "%d of %d", gArt.have[i], gArt.games);
+            fillRect(x, y + 46, w, 10, 45, 55, 72);
+            if (gArt.games) fillRect(x, y + 46, w * gArt.have[i] / gArt.games, 10, 90, 170, 255);
+            drawText(gFontSmall, GREY, x, y + 62, 0, 0, "%d to download, %d not on GameTDB", i ? discs : covers, gArt.none[i]);
+        }
+        drawText(gFontSmall, GREY, mid, 540, 1, 1180, covers + discs ? "This can take a while with many games. You can stop it, and go on another time."
+                                                                     : "Nothing left to download.");
+        return;
+    }
+    const ArtProgress *p = &gArtNow;
+    drawFrame(gArtBusy ? "{B} Stop    {HOME} Exit" : "{B} Back    {HOME} Exit");
+    if (gArtBusy) drawText(gFont, WHITE, mid, 190, 1, 0, "Downloading cover art...");
+    else if (p->gaveUp) drawText(gFont, RED, mid, 190, 1, 1180, "The download stopped");
+    else if (p->done < p->total) drawText(gFont, WHITE, mid, 190, 1, 0, "Stopped");
+    else drawText(gFont, GREEN, mid, 190, 1, 0, p->total ? "Done" : "Nothing to download");
+    if (gArtBusy) drawText(gFontSmall, GREY, mid, 245, 1, 0, "%s  -  %s", p->disc ? "Discs" : "Covers", p->id);
+    else if (p->gaveUp) drawText(gFontSmall, WHITE, mid, 245, 1, 1180, "Check the internet connection, and that the SD card isn't full or locked.");
+    fillRect(x, 310, w, 24, 45, 55, 72);
+    if (p->total) fillRect(x, 310, (int) ((int64_t) w * p->done / p->total), 24, 90, 170, 255);
+    drawText(gFont, WHITE, mid, 352, 1, 0, "%d / %d", p->done, p->total);
+    drawText(gFontSmall, GREY, mid, 420, 1, 0, "%d downloaded, %d not on GameTDB", p->added, p->none);
+    if (p->failed) drawText(gFontSmall, RED, mid, 456, 1, 0, "%d failed", p->failed);
 }
 
 // ---------------------------------------------------------------- forwarders
@@ -2059,7 +2317,7 @@ static void readWantedGame(void) {
 
 // ---------------------------------------------------------------- main
 
-enum { SCREEN_LIST, SCREEN_ERROR, SCREEN_LAUNCHING, SCREEN_DRIVES };
+enum { SCREEN_LIST, SCREEN_ERROR, SCREEN_LAUNCHING, SCREEN_MENU, SCREEN_DRIVES, SCREEN_ART, SCREEN_SEARCH };
 
 int main(int argc, char **argv) {
     (void) argc;
@@ -2084,6 +2342,7 @@ int main(int argc, char **argv) {
     drawFrame(NULL);
     drawText(gFont, GREY, SCREEN_W / 2, SCREEN_H / 2 - 20, 1, 0, "Reading the USB drive...");
     SDL_RenderPresent(gRen);
+    AXInit(); // nothing is played: the system's loading music goes on until the app takes over the sound
 
     int screen = SCREEN_LIST;
     checkPlugin();
@@ -2106,7 +2365,7 @@ int main(int argc, char **argv) {
     int coversReady = 0;
     int shortcut = 0, shortcutSel = -1; // whether game number shortcutSel is on the Wii U Menu
     carouselSetFont(gFontBig);
-    int driveRow = 0, driveTop = 0;
+    int menuRow = 0, driveRow = 0, driveTop = 0;
     // Started from a forwarder: go straight to its game
     readWantedGame();
     if (screen == SCREEN_LIST && gWanted[0]) {
@@ -2117,7 +2376,7 @@ int main(int argc, char **argv) {
             carouselStop();
             screen = launchGame(&gGames[i]) == 0 ? SCREEN_LAUNCHING : SCREEN_ERROR;
         } else {
-            fail("Game not found", "%s isn't on this USB drive. Press + to choose another one.", gWanted);
+            fail("Game not found", "%s isn't on this USB drive. Press + to choose another drive.", gWanted);
             screen = SCREEN_ERROR;
         }
     }
@@ -2146,25 +2405,92 @@ int main(int argc, char **argv) {
         }
         if ((screen == SCREEN_LIST || screen == SCREEN_ERROR) && (gPressed & BTN_PLUS) && gMochaOk) {
             carouselStop();
-            driveRow = gDriveChoice[0] && gDrive >= 0 ? gDrive + 1 : 0;
-            screen   = SCREEN_DRIVES;
+            menuRow = 0;
+            screen  = SCREEN_MENU;
             continue;
         }
-        if (screen == SCREEN_DRIVES) {
+        if (screen == SCREEN_LIST && (gPressed & BTN_X) && gGameCount && !gTouching) {
+            searchOpen();
+            screen = SCREEN_SEARCH;
+        } else if (screen == SCREEN_SEARCH) {
+            const int chosen = searchInput();
+            if (chosen != -1) screen = SCREEN_LIST;
+            if (chosen >= 0) { // go there at once, in either view
+                sel         = chosen;
+                gCover      = chosen;
+                gCoverGlide = 0;
+                gScroll     = (chosen - ROWS / 2) * ROW_H;
+                const float last = gGameCount > ROWS ? (gGameCount - ROWS) * ROW_H : 0;
+                if (gScroll > last) gScroll = last;
+                if (gScroll < 0) gScroll = 0;
+                gScrollSpeed = 0;
+                gScrollFree  = 0;
+                coversReady  = 0;
+                loadStart    = SDL_GetTicks();
+            }
+            if (screen == SCREEN_LIST) continue;
+        }
+        if (screen == SCREEN_SEARCH) {
+            drawSearch();
+            SDL_RenderPresent(gRen);
+            continue;
+        }
+        if (screen == SCREEN_ART) {
+            if (gArtBusy) {
+                carouselDownloadState(&gArtNow);
+                if (gArtNow.ended || (gPressed & BTN_B)) {
+                    if (!gArtNow.ended) { // the downloads under way are broken off, which can take a moment
+                        drawFrame(NULL);
+                        drawText(gFont, GREY, SCREEN_W / 2, SCREEN_H / 2 - 20, 1, 0, "Stopping...");
+                        SDL_RenderPresent(gRen);
+                    }
+                    carouselDownloadEnd();
+                    gArtBusy  = 0;
+                    gArtEnded = 1;
+                }
+            } else if (gPressed & BTN_B) {
+                screen      = SCREEN_MENU;
+                coversReady = 0;
+                continue;
+            } else if (!gArtEnded && (gPressed & (BTN_A | BTN_X))) {
+                gArtBusy = 1;
+                carouselDownload((gPressed & BTN_X) != 0);
+                carouselDownloadState(&gArtNow);
+            }
+            drawArt();
+            SDL_RenderPresent(gRen);
+            continue;
+        }
+        if (screen == SCREEN_MENU || screen == SCREEN_DRIVES) {
+            const int menu = screen == SCREEN_MENU;
+            const int n    = menu ? MENU_ROWS : gDriveCount + 1, first = menu ? 0 : driveTop;
+            int *row       = menu ? &menuRow : &driveRow;
             static int wasTouching;
             if (gTouching && !wasTouching && gTouchY >= DRIVE_Y && gTouchY < DRIVE_Y + DRIVE_ROWS * DRIVE_H) { // tap: select, again: use
-                int i = driveTop + (gTouchY - DRIVE_Y) / DRIVE_H;
-                if (i == driveRow) gPressed |= BTN_A;
-                else if (i <= gDriveCount) driveRow = i;
+                int i = first + (gTouchY - DRIVE_Y) / DRIVE_H;
+                if (i == *row) gPressed |= BTN_A;
+                else if (i < n) *row = i;
             }
             wasTouching = gTouching;
-            if (gPressed & BTN_UP) driveRow = (driveRow + gDriveCount) % (gDriveCount + 1);
-            if (gPressed & BTN_DOWN) driveRow = (driveRow + 1) % (gDriveCount + 1);
+            if (gPressed & BTN_UP) *row = (*row + n - 1) % n;
+            if (gPressed & BTN_DOWN) *row = (*row + 1) % n;
             if (driveTop > driveRow) driveTop = driveRow;
             if (driveTop < driveRow - DRIVE_ROWS + 1) driveTop = driveRow - DRIVE_ROWS + 1;
-            const int fresh  = (gPressed & BTN_X) != 0;
-            const int search = fresh || (gPressed & BTN_Y);
-            const int use    = !search && (gPressed & BTN_A) && (!driveRow || usbUsable(&gDrives[driveRow - 1]));
+            const int ok = (gPressed & BTN_A) != 0;
+            if (menu && ok && menuRow == MENU_DRIVE) {
+                driveRow = gDriveChoice[0] && gDrive >= 0 ? gDrive + 1 : 0;
+                screen   = SCREEN_DRIVES;
+                continue;
+            }
+            if (menu && ok && menuRow == MENU_ART && gGameCount) {
+                carouselCountArt(&gArt);
+                gArtBusy = gArtEnded = 0;
+                screen   = SCREEN_ART;
+                continue;
+            }
+            const int fresh  = menu && ok && menuRow == MENU_REREAD;
+            const int search = fresh || (menu ? ok && menuRow == MENU_SEARCH : (gPressed & BTN_Y) != 0);
+            const int use    = !menu && !search && ok && (!driveRow || usbUsable(&gDrives[driveRow - 1]));
             if (search || use) {
                 drawFrame(NULL);
                 drawText(gFont, GREY, SCREEN_W / 2, SCREEN_H / 2 - 20, 1, 0, fresh ? "Reading all games again..." : search ? "Searching for USB drives..." : "Reading the USB drive...");
@@ -2182,16 +2508,17 @@ int main(int argc, char **argv) {
                 coversReady = 0;
                 if (driveRow > gDriveCount) driveRow = 0;
                 driveTop = 0;
-                if (use) screen = noDrive ? SCREEN_ERROR : SCREEN_LIST;
+                if (use || fresh) screen = noDrive ? SCREEN_ERROR : SCREEN_LIST; // after a search, stay: what was found is shown
                 loadStart = SDL_GetTicks();
                 continue;
             }
-            if (gPressed & BTN_B) {
-                screen    = noDrive ? SCREEN_ERROR : SCREEN_LIST;
+            if (gPressed & (menu ? BTN_B | BTN_PLUS : BTN_B)) {
+                screen    = !menu ? SCREEN_MENU : noDrive ? SCREEN_ERROR : SCREEN_LIST;
                 loadStart = SDL_GetTicks();
                 continue;
             }
-            drawDrives(driveRow, driveTop);
+            if (menu) drawMenu(menuRow);
+            else drawDrives(driveRow, driveTop);
             SDL_RenderPresent(gRen);
             continue;
         }
@@ -2250,8 +2577,8 @@ int main(int argc, char **argv) {
             }
 
             if (carousel && gGameCount) {
-                drawFrame(shortcut ? "{LR} Choose    {A} Start    {Y} Remove shortcut    {-} List view    {+} Drives    {HOME} Exit"
-                                   : "{LR} Choose    {A} Start    {Y} Add to Wii U Menu    {-} List view    {+} Drives    {HOME} Exit");
+                drawFrame(shortcut ? "{LR} Choose    {A} Start    {Y} Remove shortcut    {-} List    {X} Search    {+} Settings    {HOME} Exit"
+                                   : "{LR} Choose    {A} Start    {Y} Add to Wii U Menu    {-} List    {X} Search    {+} Settings    {HOME} Exit");
                 carouselDraw(gRen, sel, gCover);
                 const Game *g = &gGames[sel];
                 drawText(gFont, g->problem[0] ? DIM : WHITE, SCREEN_W / 2, COVER_TITLE_Y, 1, 1180, "%s", g->name);
@@ -2261,8 +2588,8 @@ int main(int argc, char **argv) {
                 continue;
             }
 
-            drawFrame(shortcut ? "{DPAD} Choose    {A} Start    {Y} Remove shortcut    {-} Cover view    {+} Drives    {HOME} Exit"
-                               : "{DPAD} Choose    {A} Start    {Y} Add to Wii U Menu    {-} Cover view    {+} Drives    {HOME} Exit");
+            drawFrame(shortcut ? "{DPAD} Choose    {A} Start    {Y} Remove shortcut    {-} Covers    {X} Search    {+} Settings    {HOME} Exit"
+                               : "{DPAD} Choose    {A} Start    {Y} Add to Wii U Menu    {-} Covers    {X} Search    {+} Settings    {HOME} Exit");
             if (!gGameCount) {
                 drawText(gFont, WHITE, SCREEN_W / 2, 260, 1, 0, "No games found");
                 drawText(gFontSmall, GREY, SCREEN_W / 2, 320, 1, 0, "Put each game in usb:/wiiu/games/<Name [ID]>/");
@@ -2296,7 +2623,7 @@ int main(int argc, char **argv) {
         } else if (screen == SCREEN_ERROR) {
             const int stay = noDrive || !gMochaOk; // nothing to go back to
             if (!stay && (gPressed & (BTN_B | BTN_A))) { screen = SCREEN_LIST; continue; }
-            drawFrame(!gMochaOk ? "{HOME} Exit" : noDrive ? "{+} USB drives    {HOME} Exit" : "{B} Back    {HOME} Exit");
+            drawFrame(!gMochaOk ? "{HOME} Exit" : noDrive ? "{+} Settings    {HOME} Exit" : "{B} Back    {HOME} Exit");
             drawText(gFont, gNotice ? GREEN : RED, SCREEN_W / 2, 270, 1, 1180, "%s", gError[0]);
             drawText(gFontSmall, WHITE, SCREEN_W / 2, 340, 1, 1180, "%s", gError[1]);
         } else { // SCREEN_LAUNCHING: wait for the system to close this app
@@ -2308,10 +2635,12 @@ int main(int argc, char **argv) {
 
     carouselStop();
     unmountUsb();
+    AXQuit();
     if (gMochaOk) Mocha_DeInitLibrary();
     for (int i = 0; i < gGameCount; i++)
         if (gGames[i].icon) SDL_DestroyTexture(gGames[i].icon);
     free(gGames);
+    free(gFound);
     clearTextCache();
     KPADShutdown();
     VPADShutdown();

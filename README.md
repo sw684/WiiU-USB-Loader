@@ -139,12 +139,12 @@ Everything the loader makes is in `sd:/wiiu/usbloader/`, except shortcuts:
 
 ### Choosing the USB drive
 
-With several USB drives or partitions, press **+** to see them all and choose the one to read games from. The choice is
+With several USB drives or partitions, press **+** and choose *USB drive* to see them all and pick the one to read games from. The choice is
 remembered, also if you move the drive to another USB port. If that drive isn't connected, the app says so instead of
 using another one.
 
 **Automatic** (the default) uses the first FAT32 or NTFS partition that has a `wiiu/games` folder. Partitions in other formats
-are listed but can't be used. Press **Y** there to search again after connecting a drive, or **X** to read every game again instead of using the saved list.
+are listed but can't be used. The settings (**+**) also have *Search for USB drives*, for after connecting one, and *Read all games again*, which doesn't use the saved list.
 
 The Wii U Menu doesn't like two USB drives being connected at once. Either connect the second one while the app is open
 and unplug it before you go back to the menu, or swap drives and leave the setting on **Automatic**. Never unplug a drive
@@ -159,9 +159,13 @@ A shortcut looks for its game on the drive chosen in the app.
 Shortcuts work with both ways to install. Ones made before v0.12.0 need the `.wuhb` file in `sd:/wiiu/apps/`: remove and add
 them again to use them with only the one-file version.
 
+### Searching
+
+Press **X** and type part of a game's name, with the buttons or the touch screen. Choose a result to go to that game.
+
 ### Cover art
 
-Press **-** to switch between the list and the cover view. Hold left or right to scroll through the covers quickly. Box and disc art is downloaded once from
+Press **-** to switch between the list and the cover view. *Download cover art* in the settings (**+**) gets the art of all games at once. Hold left or right to scroll through the covers quickly. Box and disc art is downloaded once from
 [GameTDB](https://www.gametdb.com/) and kept on the SD card, so it also works offline afterwards. You can add your own in
 the same two folders:
 
@@ -174,7 +178,7 @@ sd:/wiiu/usbloader/art/
 - Name each image with the game's ID, which is shown under the game in the cover view. `.jpg` and `.png` both work.
 - To replace an image, delete the old one and add yours. The app never overwrites or deletes art that's there, including
   art of games you remove.
-- `.none` files mark art that GameTDB doesn't have. Your own image is used anyway; delete the file to search again.
+- `.none` files mark art that GameTDB doesn't have. Your own image is used anyway; delete the file to search again, or press **X** on the download screen to search again for all of them.
 - A game's folder and `.wua` copies share the same art.
 
 **Without internet on the console:** download the *Covers* (`coverM`) and *Original Discs* (`discM`) zips for your region

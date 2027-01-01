@@ -4,13 +4,16 @@
 #include <curl/curl.h>
 #include <whb/log.h>
 #include <coreinit/thread.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <setjmp.h>
 #include <malloc.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -26,7 +29,10 @@
 #define CENTER_Y 331
 #define FOCAL    850.0f
 #define SPREAD   (1000.0f / FOCAL) // keeps the cases as far apart as with a focal length of 1000
+#define LOADERS 3   // threads that load art from the SD card, and never wait for the internet: one for each core
 #define WORKERS 4   // downloads at once: GameTDB limits the speed of each, not of all together
+#define WORKERS_ALL 6 // the same while downloading everything: nothing else is going on then
+#define THREADS (LOADERS + WORKERS)
 #define PREFETCH 75 // covers saved to the SD card ahead of time, so scrolling stays smooth; not held in memory
 
 typedef struct {
@@ -41,16 +47,19 @@ typedef struct {
     SDL_Surface *dready;
     SDL_atomic_t dstate; // 0 waiting, 1 decoded, 2 no art, 3 loaded
     int derrors;
-    int isWua;
     int claimed, dclaimed; // a download thread is working on the cover / the disc (under gLock)
+    int card, dcard; // its cover / disc is on the SD card, or known not to exist: 0 not looked up yet, 1 yes, 2 no (under gLock)
     int prefetched; // its cover has been fetched ahead of time, to the SD card only
 } Case;
 
 static Case *gCase;
 static int gCount;
 static SDL_atomic_t gSel, gQuit, gMoving; // gMoving: covers are scrolling past
-static SDL_Thread *gThread[WORKERS];
+static SDL_atomic_t gDir, gStepMs, gLoadMs; // scrolling: which way (-1, 1), time per game; and how long a cover takes to load
+static SDL_atomic_t gLoaded, gDropped, gReadMs, gReadKb, gDecodeMs; // for the log
+static SDL_Thread *gThread[THREADS];
 static SDL_mutex *gLock;   // which thread works on what
+static SDL_mutex *gListLock; // the lists of files in covers/ and discs/
 static SDL_mutex *gDecode; // one image at a time in SDL_image: it decodes at full size, which can take tens of MB
 
 static void start(void);
@@ -61,14 +70,14 @@ void carouselInit(int count) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     gLock   = SDL_CreateMutex();
     gDecode = SDL_CreateMutex();
+    gListLock = SDL_CreateMutex();
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1"); // smooth scaling for textures made from now on
 }
 
-void carouselSetGame(int i, const char *id6, SDL_Texture *icon, int isWua) {
+void carouselSetGame(int i, const char *id6, SDL_Texture *icon) {
     if (i >= gCount) return;
     snprintf(gCase[i].id, sizeof gCase[i].id, "%s", id6);
-    gCase[i].icon  = icon;
-    gCase[i].isWua = isWua;
+    gCase[i].icon = icon;
     if (icon) SDL_SetTextureBlendMode(icon, SDL_BLENDMODE_BLEND);
     if (i == gCount - 1) start();
 }
@@ -135,7 +144,8 @@ static int bigWindow(void *user, curl_socket_t fd, curlsocktype purpose) {
     return CURL_SOCKOPT_OK; // only slower without it
 }
 
-// Each download thread keeps one connection open, which halves the time to find out that a file doesn't exist
+// Each download thread keeps one connection open, which halves the time to find out that a file doesn't exist. So no
+// CURLOPT_FAILONERROR: with that, curl closes the connection after every "not found".
 static CURL *openConnection(void) {
     CURL *c = curl_easy_init();
     if (!c) return NULL;
@@ -143,7 +153,6 @@ static CURL *openConnection(void) {
     curl_easy_setopt(c, CURLOPT_SOCKOPTFUNCTION, bigWindow);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_USERAGENT, "WiiU-USB-Loader");
-    curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 90L);
@@ -156,15 +165,30 @@ static CURL *openConnection(void) {
 static int fetch(CURL *c, const char *url, Buf *b) {
     memset(b, 0, sizeof *b);
     if (!c) return -1;
+    curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, b);
     CURLcode res = curl_easy_perform(c);
     long code    = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-    if (res == CURLE_OK && b->size) return 0;
+    if (res == CURLE_OK && code == 200 && b->size) return 0;
     free(b->data);
     b->data = NULL;
-    return code == 404 ? 1 : -1;
+    return res == CURLE_OK && code == 404 ? 1 : -1;
+}
+
+// The same answers as fetch, without the file itself
+static int ask(CURL *c, const char *url) {
+    Buf b = {0};
+    if (!c) return -1;
+    curl_easy_setopt(c, CURLOPT_NOBODY, 1L);
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &b);
+    CURLcode res = curl_easy_perform(c);
+    long code    = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    free(b.data);
+    return res != CURLE_OK ? -1 : code == 200 ? 0 : code == 404 ? 1 : -1;
 }
 
 static void ready(Case *g, SDL_Surface *img) {
@@ -249,41 +273,132 @@ static int decode(Case *g, Buf *b) {
     return img != NULL;
 }
 
-// Finds the art for the first of these IDs that has some, as a JPG or PNG. Returns 1 if found.
-static int findArt(const char *dir, const char *const *ids, int count, char *out, size_t size) {
+typedef struct { char (*name)[24]; int count, room; } Names;
+
+static int byName(const void *a, const void *b) { return strcasecmp(a, b); }
+
+// The files in one of the art folders. Asking the SD card for each game's files one by one would take much longer.
+static Names listFolder(const char *path) {
+    Names l = {0};
+    DIR *d  = opendir(path);
+    if (!d) return l;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strlen(e->d_name) >= sizeof *l.name) continue; // not one of ours
+        if (l.count == l.room) {
+            void *more = realloc(l.name, (l.room + 512) * sizeof *l.name);
+            if (!more) break;
+            l.name = more;
+            l.room += 512;
+        }
+        strcpy(l.name[l.count++], e->d_name);
+    }
+    closedir(d);
+    if (l.count) qsort(l.name, l.count, sizeof *l.name, byName);
+    return l;
+}
+
+static int listed(const Names *l, const char *id, const char *ending) {
+    char key[24];
+    snprintf(key, sizeof key, "%s.%s", id, ending);
+    return l->count && bsearch(key, l->name, l->count, sizeof *l->name, byName) != NULL;
+}
+
+// What's in covers/ (0) and discs/ (1), read once each time the threads start. Every name the SD card is asked for costs a
+// search through the whole folder, and a cover can have eight names: far too slow for scrolling through hundreds of games.
+static Names gList[2];
+static int gListRead[2];
+
+static int onCard(int disc, const char *id, const char *ending) {
+    SDL_LockMutex(gListLock);
+    if (!gListRead[disc]) {
+        const Uint32 t0 = SDL_GetTicks();
+        gList[disc]     = listFolder(disc ? DISCS : COVERS);
+        gListRead[disc] = 1;
+        WHBLogPrintf("[covers] %s: %d files listed in %u ms", disc ? "discs" : "covers", gList[disc].count, (unsigned) (SDL_GetTicks() - t0));
+    }
+    const int found = listed(&gList[disc], id, ending);
+    SDL_UnlockMutex(gListLock);
+    return found;
+}
+
+static void nowOnCard(int disc, const char *id, const char *ending) {
+    if (onCard(disc, id, ending)) return;
+    SDL_LockMutex(gListLock);
+    Names *l = &gList[disc];
+    if (l->count == l->room) {
+        void *more = realloc(l->name, (l->room + 512) * sizeof *l->name);
+        if (more) { l->name = more; l->room += 512; }
+    }
+    if (l->count < l->room) {
+        char key[24];
+        snprintf(key, sizeof key, "%s.%s", id, ending);
+        int i = l->count++;
+        for (; i > 0 && strcasecmp(l->name[i - 1], key) > 0; i--) memcpy(l->name[i], l->name[i - 1], sizeof *l->name);
+        strcpy(l->name[i], key);
+    }
+    SDL_UnlockMutex(gListLock);
+}
+
+static void forgetLists(void) { // only while no thread runs. Files added meanwhile, over FTP for example, are found next time
+    for (int i = 0; i < 2; i++) {
+        free(gList[i].name);
+        memset(&gList[i], 0, sizeof gList[i]);
+        gListRead[i] = 0;
+    }
+}
+
+// Finds a game's art under any of its names: the path, or 0. sure: ask the SD card itself, for before something is downloaded
+static int findArt(int disc, const char *const *ids, int count, char *out, size_t size, int sure) {
     struct stat st;
     for (int n = 0; n < count; n++)
         for (int png = 0; png < 2; png++) {
-            snprintf(out, size, "%s/%s.%s", dir, ids[n], png ? "png" : "jpg");
-            if (!stat(out, &st)) return 1;
+            snprintf(out, size, "%s/%s.%s", disc ? DISCS : COVERS, ids[n], png ? "png" : "jpg");
+            if (sure ? !stat(out, &st) : onCard(disc, ids[n], png ? "png" : "jpg")) return 1;
         }
     return 0;
 }
 
 // Notes that GameTDB has no art for a game, so it isn't searched for again
-static void markNone(const char *path) {
+static void markNone(const char *path, int disc, const char *id) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (fd >= 0) close(fd);
+    if (fd < 0) return;
+    close(fd);
+    nowOnCard(disc, id, "none");
 }
 
-// GameTDB's region for a game's ID
-static const char *homeRegion(const char *id) {
-    switch (id[0] ? id[3] : 0) {
-        case 'E': return "US";
-        case 'J': return "JA";
-        case 'D': return "DE";
-        case 'F': return "FR";
-        case 'S': return "ES";
-        case 'I': return "IT";
+// Where GameTDB can have the art of this ID, most likely first; ends with NULL. American and Japanese games are only listed
+// under their own region, European ones under the languages they came out in.
+static const char *const *regions(const char *id) {
+    static const char *const us[] = {"US", "EN", NULL}, *const ja[] = {"JA", "US", NULL};
+    static const char *const de[] = {"DE", "EN", "FR", "ES", "IT", "AU", NULL}, *const fr[] = {"FR", "EN", "DE", "ES", "IT", "AU", NULL};
+    static const char *const es[] = {"ES", "EN", "FR", "DE", "IT", "AU", NULL}, *const it[] = {"IT", "EN", "FR", "DE", "ES", "AU", NULL};
+    static const char *const en[] = {"EN", "FR", "DE", "ES", "IT", "AU", "US", NULL};
+    switch (strlen(id) > 3 ? id[3] : 0) {
+        case 'E': return us;
+        case 'J': return ja;
+        case 'D': return de;
+        case 'F': return fr;
+        case 'S': return es;
+        case 'I': return it;
     }
-    return "EN";
+    return en;
 }
+
+// The covers have been scrolled past this game while its own was being loaded
+static int passed(const Case *g) {
+    const int off = (int) (g - gCase) - SDL_AtomicGet(&gSel);
+    return abs(off) > KEEP || (SDL_AtomicGet(&gMoving) && off * SDL_AtomicGet(&gDir) < -NEAR);
+}
+
+// What became of a game's art. ART_NONE: GameTDB has none. ART_FAILED: it couldn't be fetched, read or saved
+enum { ART_HAD, ART_NEW, ART_NONE, ART_FAILED };
 
 // Loads a game's cover from the SD card, downloading it first if needed. keep 0: only make sure it's on the card.
-static void getCover(Case *g, CURL *c, int keep) {
+// again: search for it even if it wasn't found before.
+static int getCover(Case *g, CURL *c, int keep, int again) {
     char path[200], url[200], alt[8], four[8], alt4[8], none[200];
-    struct stat st;
-    if (!g->id[0]) { SDL_AtomicSet(&g->state, 2); return; }
+    if (!g->id[0]) { SDL_AtomicSet(&g->state, 2); return ART_NONE; }
     snprintf(four, sizeof four, "%.4s", g->id);
     // The same game's ID in the other main region, in case only that one has art
     snprintf(alt, sizeof alt, "%s", g->id);
@@ -291,51 +406,70 @@ static void getCover(Case *g, CURL *c, int keep) {
     snprintf(alt4, sizeof alt4, "%.4s", alt);
     // eShop games are listed under 4 characters
     const char *ids[] = {g->id, four, alt, alt4};
-    if (findArt(COVERS, ids, 4, path, sizeof path)) {
+    snprintf(none, sizeof none, COVERS "/%s.none", g->id);
+    const int had = findArt(0, ids, 4, path, sizeof path, 0);
+    if (!had && !again && onCard(0, g->id, "none")) { SDL_AtomicSet(&g->state, 2); return ART_NONE; } // searched before, nothing there
+    if (had || findArt(0, ids, 4, path, sizeof path, 1)) {
         Buf b;
-        if (!keep) return;
-        if (readAll(path, &b) && decode(g, &b)) return;
+        if (!keep) return ART_HAD;
+        if (passed(g)) return ART_HAD;
+        const Uint32 t0 = SDL_GetTicks();
+        if (readAll(path, &b)) {
+            const Uint32 t1 = SDL_GetTicks();
+            SDL_AtomicAdd(&gReadMs, (int) (t1 - t0));
+            SDL_AtomicAdd(&gReadKb, (int) (b.size / 1024));
+            if (passed(g)) { free(b.data); SDL_AtomicAdd(&gDropped, 1); return ART_HAD; }
+            if (decode(g, &b)) {
+                const int ms = (int) (SDL_GetTicks() - t0);
+                SDL_AtomicAdd(&gDecodeMs, (int) (SDL_GetTicks() - t1));
+                SDL_AtomicAdd(&gLoaded, 1);
+                SDL_AtomicSet(&gLoadMs, (SDL_AtomicGet(&gLoadMs) * 3 + ms) / 4);
+                return ART_HAD;
+            }
+        }
         WHBLogPrintf("[covers] can't read %s", path); // left alone: it may be one the user added
         SDL_AtomicSet(&g->state, 2);
-        return;
+        return ART_FAILED;
     }
-    snprintf(none, sizeof none, COVERS "/%s.none", g->id);
-    if (!stat(none, &st)) { SDL_AtomicSet(&g->state, 2); return; } // searched before, nothing there
     snprintf(path, sizeof path, COVERS "/%s.jpg", g->id);
     Uint32 t0 = SDL_GetTicks();
     int tried = 0;
-    const char *try[] = {homeRegion(g->id), "US", "EN", "JA", "FR", "DE", "ES", "IT", "AU"};
-    const char *size[] = {"coverfullHQ", "coverfull", "coverHQ", "coverM", "cover"};
-    // Full covers, then front covers, in the likely regions; last, front covers in the other languages
-    for (int pass = 0; pass < 3; pass++)
-        for (int n = 0; n < 4; n++)
-            for (int i = pass < 2 ? 0 : 3; i < (pass < 2 ? 3 : 9); i++)
-                for (int k = pass ? 2 : 0; k < (pass ? 5 : 2); k++) {
-                    if (SDL_AtomicGet(&gQuit)) return;
-                    if (i && !strcmp(try[i], try[0])) continue; // the game's own region has been tried
-                    snprintf(url, sizeof url, "http://art.gametdb.com/wiiu/%s/%s/%s.jpg", size[k], try[i], ids[n]);
-                    Buf b;
-                    int r = fetch(c, url, &b);
-                    tried++;
-                    if (r == 0) {
-                        Uint32 t1 = SDL_GetTicks();
-                        int jpg   = b.size > 2 && b.data[0] == 0xFF && b.data[1] == 0xD8;
-                        WHBLogPrintf("[covers] %s: %u KB, %d requests in %u ms", g->id, (unsigned) (b.size / 1024), tried, (unsigned) (t1 - t0));
-                        if (jpg) writeAll(path, b.data, b.size);
-                        if (jpg && !keep) { free(b.data); return; }
-                        if (decode(g, &b)) return;
-                        remove(path);
-                        WHBLogPrintf("[covers] couldn't decode %s", url);
-                    } else if (r < 0) {
-                        WHBLogPrintf("[covers] %s failed, attempt %d: %s", g->id, g->errors + 1, url);
-                        if (++g->errors >= 3) SDL_AtomicSet(&g->state, 2);
-                        SDL_Delay(500);
-                        return;
-                    }
-                }
+    const char *size[] = {"coverfullHQ", "coverfull", "coverHQ", "coverM", "cover"}; // full covers, then front covers
+    // GameTDB has the smallest size of every cover it has, so asking for that one tells whether there's anything
+    for (int n = 0; n < 4; n++)
+        for (const char *const *region = regions(ids[n]); *region; region++) {
+            int r = 0;
+            for (int k = -1; k < 5 && r >= 0; k++) {
+                if (SDL_AtomicGet(&gQuit)) return ART_FAILED;
+                snprintf(url, sizeof url, "http://art.gametdb.com/wiiu/%s/%s/%s.jpg", size[k < 0 ? 4 : k], *region, ids[n]);
+                Buf b;
+                r = k < 0 ? ask(c, url) : fetch(c, url, &b);
+                tried++;
+                if (k < 0 && r > 0) break; // nothing here
+                if (k < 0 || r > 0) continue;
+                if (r < 0) break;
+                Uint32 t1 = SDL_GetTicks();
+                int jpg   = b.size > 2 && b.data[0] == 0xFF && b.data[1] == 0xD8;
+                WHBLogPrintf("[covers] %s: %u KB, %d requests in %u ms", g->id, (unsigned) (b.size / 1024), tried, (unsigned) (t1 - t0));
+                int saved = jpg && writeAll(path, b.data, b.size);
+                if (saved) { remove(none); nowOnCard(0, g->id, "jpg"); } // none: of an earlier search
+                if (jpg && !keep) { free(b.data); return saved ? ART_NEW : ART_FAILED; }
+                if (decode(g, &b)) return ART_NEW;
+                remove(path);
+                WHBLogPrintf("[covers] couldn't decode %s", url);
+            }
+            if (r < 0) {
+                if (SDL_AtomicGet(&gQuit)) return ART_FAILED; // stopped, not failed
+                WHBLogPrintf("[covers] %s failed, attempt %d: %s", g->id, g->errors + 1, url);
+                if (++g->errors >= 3) SDL_AtomicSet(&g->state, 2);
+                SDL_Delay(500);
+                return ART_FAILED;
+            }
+        }
     WHBLogPrintf("[covers] no art found for '%s'", g->id);
-    markNone(none);
+    markNone(none, 0, g->id);
     SDL_AtomicSet(&g->state, 2);
+    return ART_NONE;
 }
 
 // ---- disc art: wiiu/disc/<region>/<ID>.png on GameTDB, kept as it is
@@ -350,56 +484,66 @@ static int decodeDisc(Case *g, Buf *b) { // frees b->data
     return 1;
 }
 
-static void getDisc(Case *g, CURL *c) {
+static int getDisc(Case *g, CURL *c, int keep, int again) {
     char path[200], none[200], url[200], alt[8];
-    struct stat st;
-    if (!g->id[0]) { SDL_AtomicSet(&g->dstate, 2); return; }
+    if (!g->id[0]) { SDL_AtomicSet(&g->dstate, 2); return ART_NONE; }
     snprintf(alt, sizeof alt, "%s", g->id);
     alt[3] = alt[3] == 'E' ? 'P' : 'E';
-    const char *ids[] = {g->id, alt}, *try[] = {homeRegion(g->id), "US", "EN", "JA", "FR", "DE", "ES", "IT", "AU"};
-    if (findArt(DISCS, ids, 2, path, sizeof path)) {
+    const char *ids[] = {g->id, alt};
+    snprintf(none, sizeof none, DISCS "/%s.none", g->id);
+    const int had = findArt(1, ids, 2, path, sizeof path, 0);
+    if (!had && !again && onCard(1, g->id, "none")) { SDL_AtomicSet(&g->dstate, 2); return ART_NONE; }
+    if (had || findArt(1, ids, 2, path, sizeof path, 1)) {
         Buf b;
-        if (readAll(path, &b) && decodeDisc(g, &b)) return;
+        if (!keep) return ART_HAD;
+        if (readAll(path, &b) && decodeDisc(g, &b)) return ART_HAD;
         WHBLogPrintf("[covers] can't read %s", path);
         SDL_AtomicSet(&g->dstate, 2);
-        return;
+        return ART_FAILED;
     }
-    snprintf(none, sizeof none, DISCS "/%s.none", g->id);
-    if (!stat(none, &st)) { SDL_AtomicSet(&g->dstate, 2); return; }
     snprintf(path, sizeof path, DISCS "/%s.png", g->id);
     for (int n = 0; n < 2; n++)
-        for (int i = 0; i < 9; i++) {
-            if (SDL_AtomicGet(&gQuit)) return;
-            snprintf(url, sizeof url, "http://art.gametdb.com/wiiu/disc/%s/%s.png", try[i], ids[n]);
-            if (i && !strcmp(try[i], try[0])) continue; // the game's own region has been tried
+        for (const char *const *region = regions(ids[n]); *region; region++) {
+            if (SDL_AtomicGet(&gQuit)) return ART_FAILED;
+            snprintf(url, sizeof url, "http://art.gametdb.com/wiiu/disc/%s/%s.png", *region, ids[n]);
             Buf b;
             int r = fetch(c, url, &b);
             if (r == 0) {
-                writeAll(path, b.data, b.size);
-                if (decodeDisc(g, &b)) return;
+                int saved = writeAll(path, b.data, b.size);
+                if (decodeDisc(g, &b)) { // also with keep 0: shows that it's a real image
+                    if (saved) { remove(none); nowOnCard(1, g->id, "png"); }
+                    return saved || keep ? ART_NEW : ART_FAILED;
+                }
                 remove(path);
             } else if (r < 0) {
+                if (SDL_AtomicGet(&gQuit)) return ART_FAILED; // stopped, not failed
                 WHBLogPrintf("[covers] disc %s failed, attempt %d: %s", g->id, g->derrors + 1, url);
                 if (++g->derrors >= 3) SDL_AtomicSet(&g->dstate, 2);
                 SDL_Delay(500);
-                return;
+                return ART_FAILED;
             }
         }
     WHBLogPrintf("[covers] no disc art found for '%s'", g->id);
-    markNone(none);
+    markNone(none, 1, g->id);
     SDL_AtomicSet(&g->dstate, 2);
+    return ART_NONE;
 }
 static int worker(void *unused);
 
-static void start(void) {
+static int downloader(void *unused);
+
+static void startThreads(int (*work)(void *), int count) {
     if (gThread[0]) return;
     SDL_AtomicSet(&gQuit, 0);
     mkdir("fs:/vol/external01/wiiu/usbloader", 0777);
     mkdir(ART, 0777);
     mkdir(COVERS, 0777);
     mkdir(DISCS, 0777);
-    for (int i = 0; i < WORKERS; i++) gThread[i] = SDL_CreateThread(worker, "covers", NULL);
+    for (int i = 0; i < gCount; i++) gCase[i].card = gCase[i].dcard = 0;
+    for (int i = 0; i < count; i++) gThread[i] = SDL_CreateThread(work, "covers", (void *) (intptr_t) i);
 }
+
+static void start(void) { startThreads(worker, THREADS); }
 
 // Another thread has this game's files in hand. By ID: a game's folder and WUA copies share them.
 static int busy(const Case *g, int disc) {
@@ -410,45 +554,76 @@ static int busy(const Case *g, int disc) {
 
 enum { JOB_NONE, JOB_COVER, JOB_DISC, JOB_PREFETCH };
 
-// Picks the most urgent job no other thread has, and claims it
-static int claim(Case **out) {
+// Whether this art can be had without the internet: it's on the SD card, or known not to exist
+static int local(Case *g, int disc) {
+    int *known = disc ? &g->dcard : &g->card;
+    if (!*known) {
+        char path[200], four[8], alt[8], alt4[8];
+        snprintf(four, sizeof four, "%.4s", g->id);
+        snprintf(alt, sizeof alt, "%s", g->id);
+        if (strlen(alt) > 3) alt[3] = alt[3] == 'E' ? 'P' : 'E';
+        snprintf(alt4, sizeof alt4, "%.4s", alt);
+        const char *ids[] = {g->id, alt, four, alt4};
+        *known = !g->id[0] || findArt(disc, ids, disc ? 2 : 4, path, sizeof path, 0) || onCard(disc, g->id, "none") ? 1 : 2;
+    }
+    return *known == 1;
+}
+
+// Picks the most urgent job no other thread has, and claims it. loader: this thread only takes art that's on the SD card,
+// the others only what has to be downloaded.
+static int claim(Case **out, int loader) {
     // covers near the selection, then discs for it and its neighbours, then covers a little further out
     static const struct { int job, from, to; } order[] = {{JOB_COVER, 0, KEEP}, {JOB_DISC, 0, 2}, {JOB_PREFETCH, KEEP + 1, PREFETCH}};
-    int sel = SDL_AtomicGet(&gSel);
+    const int sel = SDL_AtomicGet(&gSel), moving = SDL_AtomicGet(&gMoving);
     for (int k = 0; k < 3; k++) {
-        if (order[k].job == JOB_DISC && SDL_AtomicGet(&gMoving)) continue; // only for games stopped at
-        for (int d = order[k].from; d <= order[k].to; d++)
-            for (int s = -1; s <= 1; s += 2) {
-                int i = sel + s * d, job = order[k].job;
-                if (i < 0 || i >= gCount) continue;
-                Case *g = &gCase[i];
-                if (SDL_AtomicGet(job == JOB_DISC ? &g->dstate : &g->state)) continue;
-                if ((job == JOB_PREFETCH && g->prefetched) || busy(g, job == JOB_DISC)) continue;
-                if (job == JOB_DISC) g->dclaimed = 1;
-                else g->claimed = 1;
-                if (job == JOB_PREFETCH) g->prefetched = 1;
-                *out = g;
-                return job;
-            }
+        const int job = order[k].job;
+        if (job == JOB_DISC && moving) continue; // only for games stopped at
+        if (job == JOB_PREFETCH && (loader || moving)) continue;
+        // Scrolling: first the covers that come up by the time they're loaded, then those before them, then the ones behind
+        int dir = -1, lead = 0;
+        if (job == JOB_COVER && moving) {
+            const int step = SDL_AtomicGet(&gStepMs);
+            dir  = SDL_AtomicGet(&gDir) < 0 ? -1 : 1;
+            lead = step > 0 ? (SDL_AtomicGet(&gLoadMs) + step - 1) / step : 0;
+            if (lead > KEEP - 2) lead = KEEP - 2;
+        }
+        const int count = job == JOB_COVER && moving ? KEEP + 1 + NEAR : 2 * (order[k].to - order[k].from + 1);
+        for (int n = 0; n < count; n++) {
+            int off;
+            if (job == JOB_COVER && moving) off = dir * (n <= KEEP - lead ? lead + n : n <= KEEP ? KEEP - n : KEEP - n);
+            else off = (n & 1 ? 1 : -1) * (order[k].from + n / 2);
+            const int i = sel + off;
+            if (i < 0 || i >= gCount) continue;
+            Case *g = &gCase[i];
+            if (SDL_AtomicGet(job == JOB_DISC ? &g->dstate : &g->state)) continue;
+            if ((job == JOB_PREFETCH && g->prefetched) || busy(g, job == JOB_DISC)) continue;
+            if (local(g, job == JOB_DISC) != loader) continue;
+            if (job == JOB_DISC) g->dclaimed = 1;
+            else g->claimed = 1;
+            if (job == JOB_PREFETCH) g->prefetched = 1;
+            *out = g;
+            return job;
+        }
     }
     return JOB_NONE;
 }
 
-static int worker(void *unused) {
+static int worker(void *number) {
+    const int loader = (intptr_t) number < LOADERS;
     OSSetThreadPriority(OSGetCurrentThread(), 20); // below the main thread (16): decoding mustn't make scrolling stutter
-    CURL *c = openConnection();
+    CURL *c = loader ? NULL : openConnection();
     while (!SDL_AtomicGet(&gQuit)) {
         Case *g = NULL;
         SDL_LockMutex(gLock);
-        int job = claim(&g);
+        int job = claim(&g, loader);
         SDL_UnlockMutex(gLock);
-        if (job == JOB_COVER) getCover(g, c, 1);
-        else if (job == JOB_DISC) getDisc(g, c);
-        else if (job == JOB_PREFETCH) getCover(g, c, 0);
-        else { SDL_Delay(50); continue; }
+        if (job == JOB_COVER) getCover(g, c, 1, 0);
+        else if (job == JOB_DISC) getDisc(g, c, 1, 0);
+        else if (job == JOB_PREFETCH) getCover(g, c, 0, 0);
+        else { SDL_Delay(loader ? 10 : 50); continue; }
         SDL_LockMutex(gLock);
-        if (job == JOB_DISC) g->dclaimed = 0;
-        else g->claimed = 0;
+        if (job == JOB_DISC) g->dclaimed = g->dcard = 0;
+        else g->claimed = g->card = 0;
         SDL_UnlockMutex(gLock);
     }
     if (c) curl_easy_cleanup(c);
@@ -457,10 +632,11 @@ static int worker(void *unused) {
 
 void carouselStop(void) {
     SDL_AtomicSet(&gQuit, 1);
-    for (int i = 0; i < WORKERS; i++) {
+    for (int i = 0; i < THREADS; i++) {
         if (gThread[i]) SDL_WaitThread(gThread[i], NULL);
         gThread[i] = NULL;
     }
+    forgetLists();
 }
 
 void carouselClear(void) {
@@ -475,6 +651,131 @@ void carouselClear(void) {
     free(gCase);
     gCase  = NULL;
     gCount = 0;
+}
+
+// ---- downloading the art of all games, on request
+
+typedef struct { char id[8]; int disc; } Job;
+static Job *gJob; // covers first: they matter most if it's stopped halfway
+static int gJobs, gAgain;
+static Uint32 gJobsStart;
+static SDL_atomic_t gNext, gJobsDone, gGot[4], gInARow; // gGot: by ART_*. gInARow: failures without anything else in between
+#define GIVE_UP 8 // that many in a row: no internet, or a full SD card
+
+static int byId(const void *a, const void *b) { return strcmp(((const Job *) a)->id, ((const Job *) b)->id); }
+
+// Counts the art on the SD card. With job, also fills in what to download, and returns how many that are.
+static int survey(ArtCount *n, Job *job, int again) {
+    int jobs = 0;
+    memset(n, 0, sizeof *n);
+    Job *id = malloc((gCount ? gCount : 1) * sizeof *id); // each ID once: a game's folder and WUA copies share the art
+    if (!id) return 0;
+    for (int i = 0; i < gCount; i++) if (gCase[i].id[0]) strcpy(id[n->games++].id, gCase[i].id);
+    qsort(id, n->games, sizeof *id, byId);
+    int unique = 0;
+    for (int i = 0; i < n->games; i++) if (!i || strcmp(id[i].id, id[unique - 1].id)) id[unique++] = id[i];
+    n->games = unique;
+    for (int disc = 0; disc < 2; disc++) {
+        Names l = listFolder(disc ? DISCS : COVERS);
+        for (int i = 0; i < unique; i++) {
+            // The same names as getCover and getDisc look for
+            char alt[8], four[8], alt4[8];
+            strcpy(alt, id[i].id);
+            if (strlen(alt) > 3) alt[3] = alt[3] == 'E' ? 'P' : 'E';
+            snprintf(four, sizeof four, "%.4s", id[i].id);
+            snprintf(alt4, sizeof alt4, "%.4s", alt);
+            const char *names[] = {id[i].id, alt, four, alt4};
+            int have = 0;
+            for (int k = 0; k < (disc ? 2 : 4) && !have; k++) have = listed(&l, names[k], "jpg") || listed(&l, names[k], "png");
+            const int none = !have && listed(&l, id[i].id, "none");
+            if (have) n->have[disc]++;
+            else if (none) n->none[disc]++;
+            if (job && !have && (!none || again)) {
+                job[jobs]        = id[i];
+                job[jobs++].disc = disc;
+            }
+        }
+        free(l.name);
+    }
+    free(id);
+    return jobs;
+}
+
+void carouselCountArt(ArtCount *n) { survey(n, NULL, 0); }
+
+static int downloader(void *unused) {
+    (void) unused;
+    OSSetThreadPriority(OSGetCurrentThread(), 20);
+    CURL *c = openConnection();
+    while (!SDL_AtomicGet(&gQuit) && SDL_AtomicGet(&gInARow) < GIVE_UP) {
+        const int i = SDL_AtomicAdd(&gNext, 1);
+        if (i >= gJobs) break;
+        Case g  = {0}; // not the one on screen: nothing is kept in memory
+        int got = ART_FAILED;
+        strcpy(g.id, gJob[i].id);
+        for (int n = 0; n < 2 && got == ART_FAILED && !SDL_AtomicGet(&gQuit); n++) got = gJob[i].disc ? getDisc(&g, c, 0, gAgain) : getCover(&g, c, 0, gAgain);
+        SDL_FreeSurface(g.ready);
+        SDL_FreeSurface(g.dready);
+        if (SDL_AtomicGet(&gQuit) && got == ART_FAILED) break; // stopped, not failed
+        SDL_AtomicAdd(&gGot[got], 1);
+        if (got == ART_FAILED) SDL_AtomicAdd(&gInARow, 1);
+        else SDL_AtomicSet(&gInARow, 0);
+        SDL_AtomicAdd(&gJobsDone, 1);
+    }
+    if (c) curl_easy_cleanup(c);
+    return 0;
+}
+
+int carouselDownload(int again) {
+    carouselStop();
+    free(gJob);
+    gJob  = malloc((gCount ? gCount : 1) * 2 * sizeof *gJob);
+    gJobs = 0;
+    ArtCount n;
+    if (gJob) gJobs = survey(&n, gJob, again);
+    gAgain = again;
+    gJobsStart = SDL_GetTicks();
+    SDL_AtomicSet(&gNext, 0);
+    SDL_AtomicSet(&gJobsDone, 0);
+    SDL_AtomicSet(&gInARow, 0);
+    for (int i = 0; i < 4; i++) SDL_AtomicSet(&gGot[i], 0);
+    WHBLogPrintf("[covers] download all: %d to get%s", gJobs, again ? ", also those not found before" : "");
+    if (gJobs) startThreads(downloader, WORKERS_ALL);
+    return gJobs;
+}
+
+void carouselDownloadState(ArtProgress *p) {
+    p->total   = gJobs;
+    p->done    = SDL_AtomicGet(&gJobsDone);
+    p->added   = SDL_AtomicGet(&gGot[ART_NEW]);
+    p->none    = SDL_AtomicGet(&gGot[ART_NONE]);
+    p->failed  = SDL_AtomicGet(&gGot[ART_FAILED]);
+    p->gaveUp  = SDL_AtomicGet(&gInARow) >= GIVE_UP;
+    p->ended   = p->done >= p->total || p->gaveUp;
+    p->id[0]   = 0;
+    const int i = SDL_AtomicGet(&gNext) - 1;
+    p->disc     = 0;
+    if (i >= 0 && gJobs) {
+        const Job *j = &gJob[i < gJobs ? i : gJobs - 1];
+        strcpy(p->id, j->id);
+        p->disc = j->disc;
+    }
+}
+
+// Ends the download, finished or not, and lets the cover view look at the SD card again
+void carouselDownloadEnd(void) {
+    carouselStop();
+    WHBLogPrintf("[covers] download all: %d of %d done, %d new, %d not found, %d failed, in %u s", SDL_AtomicGet(&gJobsDone), gJobs,
+                 SDL_AtomicGet(&gGot[ART_NEW]), SDL_AtomicGet(&gGot[ART_NONE]), SDL_AtomicGet(&gGot[ART_FAILED]), (unsigned) ((SDL_GetTicks() - gJobsStart) / 1000));
+    free(gJob);
+    gJob  = NULL;
+    gJobs = 0;
+    for (int i = 0; i < gCount; i++) {
+        Case *g = &gCase[i];
+        if (SDL_AtomicGet(&g->state) == 2) SDL_AtomicSet(&g->state, 0);
+        if (SDL_AtomicGet(&g->dstate) == 2) SDL_AtomicSet(&g->dstate, 0);
+        g->errors = g->derrors = g->claimed = g->dclaimed = g->prefetched = 0;
+    }
 }
 
 // Animation state: gPlaying is the opening sequence, a* describe the case being drawn right now
@@ -686,24 +987,6 @@ static SDL_Texture *standIn(SDL_Renderer *ren) {
     return gStand;
 }
 
-// The label on the cover of games that are .wua files
-static SDL_Texture *wuaBadge(SDL_Renderer *ren) {
-    static SDL_Texture *badge;
-    if (badge || !gFont) return badge;
-    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, 160, 64, 32, SDL_PIXELFORMAT_RGBA32);
-    SDL_Surface *t = TTF_RenderUTF8_Blended(gFont, "WUA", (SDL_Color){255, 255, 255, 255});
-    if (s && t) {
-        SDL_FillRect(s, NULL, SDL_MapRGBA(s->format, 24, 84, 160, 255));
-        SDL_Rect d = {80 - t->w / 2, 32 - t->h / 2, t->w, t->h};
-        SDL_BlitSurface(t, NULL, s, &d);
-        badge = SDL_CreateTextureFromSurface(ren, s);
-        if (badge) SDL_SetTextureBlendMode(badge, SDL_BLENDMODE_BLEND);
-    }
-    SDL_FreeSurface(t);
-    SDL_FreeSurface(s);
-    return badge;
-}
-
 // A translucent blue Wii U case, whose front cover can swing open to show the disc on its tray
 static void drawCase(SDL_Renderer *ren, const Case *g, float yaw, float x, float z) {
     const float W = 0.36f, H = 1.02f, D = 0.038f, S = 0.025f, R = 0.035f, M = 0.012f;
@@ -789,12 +1072,6 @@ static void drawCase(SDL_Renderer *ren, const Case *g, float yaw, float x, float
     if (full) face(ren, full, 0.5f + S, 1, fa, ar, H - 2 * M, yaw, x, z, lit, 0, R / 2);
     else if (g->cover) face(ren, g->cover, 0, 1, fa, ar, H - 2 * M, yaw, x, z, lit, 0, R / 2);
     gAlphaMul = aAlpha;
-    if (g->isWua) { // bottom right corner of the front
-        const float at = 2 * W - 0.215f;
-        const float ob[] = {-W + at * cp, -H / 2 + 0.105f, hz - at * sp}, rb[] = {0.18f * cp, 0, -0.18f * sp};
-        SDL_Texture *badge = wuaBadge(ren);
-        if (badge) face(ren, badge, 0, 1, ob, rb, 0.072f, yaw, x, z, lit, 0.012f, 0.012f);
-    }
     if (aOpen < 0.01f) { // gloss: a soft band of light that slides as the case turns
         float at = -0.15f + yaw * 0.5f;
         SDL_Color glint = {255, 255, 255, 30};
@@ -881,7 +1158,7 @@ void carouselDraw(SDL_Renderer *ren, int sel, float pos) {
     if (!gCount) return;
     // How smoothly the covers scroll past, for the log
     static float lastPos = -1, calm = 1; // calm: how much the middle case sways, none while moving
-    static Uint32 lastDraw, frames, slow, worst, worstUp, total;
+    static Uint32 lastDraw, frames, slow, worst, worstUp, total, bare;
     Uint32 now = SDL_GetTicks(), took = now - lastDraw;
     int moving = lastPos >= 0 && fabsf(pos - lastPos) > 0.03f;
     if (moving && took < 1000) {
@@ -893,11 +1170,27 @@ void carouselDraw(SDL_Renderer *ren, int sel, float pos) {
         if (frames >= 30)
             WHBLogPrintf("[covers] scrolled %u frames, %u ms each on average, %u over 20 ms, slowest %u ms, slowest texture %u ms",
                          (unsigned) frames, (unsigned) (total / frames), (unsigned) slow, (unsigned) worst, (unsigned) worstUp);
-        frames = slow = worst = worstUp = total = 0;
+        const int n = SDL_AtomicSet(&gLoaded, 0), rd = SDL_AtomicSet(&gReadMs, 0), kb = SDL_AtomicSet(&gReadKb, 0);
+        const int dec = SDL_AtomicSet(&gDecodeMs, 0), drop = SDL_AtomicSet(&gDropped, 0);
+        if (frames >= 30 && n + drop)
+            WHBLogPrintf("[covers] %d ms per game; %d covers loaded, each %d KB, read in %d ms, decoded in %d ms; %d dropped; %u frames without the middle cover",
+                         SDL_AtomicGet(&gStepMs), n, kb / (n + drop), rd / (n + drop), n ? dec / n : 0, drop, (unsigned) bare);
+        frames = slow = worst = worstUp = total = bare = 0;
     }
     lastPos  = pos;
     lastDraw = now;
     calm += ((moving ? 0 : 1) - calm) * (moving ? 0.3f : 0.05f);
+    static int lastSel = -1;
+    static Uint32 selAt;
+    if (sel != lastSel) {
+        const int games = abs(sel - lastSel), step = (int) (now - selAt) / (games ? games : 1);
+        SDL_AtomicSet(&gDir, sel > lastSel ? 1 : -1);
+        SDL_AtomicSet(&gStepMs, step < 1 ? 1 : step > 1000 ? 1000 : step);
+        lastSel = sel;
+        selAt   = now;
+    }
+    const int st = SDL_AtomicGet(&gCase[sel].state);
+    if (moving && (st == 0 || st == 1)) bare++; // the middle case has no cover yet
     SDL_AtomicSet(&gMoving, moving);
     SDL_AtomicSet(&gSel, sel);
     start();
